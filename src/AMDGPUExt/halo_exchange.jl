@@ -2,11 +2,13 @@ import HaloGrids
 import HaloGrids: ExchangeCache, sendbuf, recvbuf, MPI
 using AMDGPU
 
-# Mirrors src/CUDAExt/halo_exchange.jl exactly (see that file for the full
-# rationale on why no custom kernel is needed and why staging must move raw,
-# unwrapped bytes rather than typed/viewed buffers) — ROCArray gets the same
-# generic strided copyto! from GPUArrays.jl that CuArray does. Untested on
-# this machine; see src/AMDGPUExt/shared.jl.
+# Mirrors src/CUDAExt/halo_exchange.jl except for staged (non-GPU-aware)
+# transport: CUDA packs into page-locked host memory mapped into the device,
+# while this path packs into device buffers and copies them to the core's host
+# buffers in stage_send!/stage_recv!, moving raw, unwrapped bytes rather than
+# typed/viewed buffers. ROCArray gets the same generic strided copyto! from
+# GPUArrays.jl that CuArray does. Untested on this machine; see
+# src/AMDGPUExt/shared.jl.
 HaloGrids.pack_target(cache::ExchangeCache, i::Integer, n::Integer, ::Type{T}, len::Integer, ::AnyROCArray) where {T} =
     gpu_sendbuf(cache, i, n, T, len)
 HaloGrids.unpack_source(cache::ExchangeCache, i::Integer, n::Integer, ::Type{T}, len::Integer, ::AnyROCArray) where {T} =
@@ -50,4 +52,11 @@ function HaloGrids.prepare_mpi!(cache::ExchangeCache, ::AnyROCArray)
     cache.gpu_aware_mpi || return nothing
     AMDGPU.synchronize()
     return nothing
+end
+
+# See `swap_stream!` in backend.jl (used by @hide_halo_communication).
+function HaloGrids.swap_stream!(stream::AMDGPU.HIPStream)
+    previous = AMDGPU.stream()
+    AMDGPU.stream!(stream)
+    return previous
 end

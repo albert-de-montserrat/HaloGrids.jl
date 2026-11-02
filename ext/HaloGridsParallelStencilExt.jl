@@ -24,9 +24,63 @@ split_backend(caller::Module) =
     !ParallelStencil.ParallelKernel.iscpu(ParallelStencil.get_package(caller))
 
 # Internal: always split, whatever the backend. Lets the Threads-backend tests
-# cover the split schedule.
+# cover the host split schedule (`split_on_host` below).
 macro hide_halo_communication_split(args...)
     return hide_halo_communication_expr(__module__, args...; split=true)
+end
+
+# GPU schedule. The outer slabs run on ParallelStencil's high-priority streams
+# and the inner box on its low-priority ones, so the boundary updates and the
+# whole blocking exchange (every dimension, in order) run on high-priority
+# stream 1 while the inner box computes. Leading sync: the extra streams do not
+# wait for work already queued on the task's stream.
+function split_on_streams(kernel, outer, inner, boundary_updates, grid, fields)
+    k, previous = gensym.((:k, :previous))
+    return quote
+        ParallelStencil.@synchronize
+        for $k in eachindex($outer)
+            ParallelStencil.@parallel_async $outer[$k] stream=ParallelStencil.ParallelKernel.@get_priority_stream($k) $kernel
+        end
+        for $k in eachindex($outer)
+            ParallelStencil.ParallelKernel.@synchronize(ParallelStencil.ParallelKernel.@get_priority_stream($k))
+        end
+        for $k in eachindex($inner)
+            ParallelStencil.@parallel_async $inner[$k] stream=ParallelStencil.ParallelKernel.@get_stream($k) $kernel
+        end
+        $previous = HaloGrids.swap_stream!(ParallelStencil.ParallelKernel.@get_priority_stream(1))
+        try
+            $(boundary_updates...)
+            HaloGrids.update_halo!($grid, $(fields...))
+            ParallelStencil.ParallelKernel.@synchronize(ParallelStencil.ParallelKernel.@get_priority_stream(1))
+        finally
+            HaloGrids.swap_stream!($previous)
+            for $k in eachindex($inner)
+                ParallelStencil.ParallelKernel.@synchronize(ParallelStencil.ParallelKernel.@get_stream($k))
+            end
+        end
+    end
+end
+
+# Host schedule (forced split on a CPU backend, for tests): launches are
+# synchronous, so only the final dimension's exchange is pending during the
+# inner launch.
+function split_on_host(kernel, outer, inner, boundary_updates, grid, fields)
+    range, handle = gensym.((:range, :handle))
+    return quote
+        for $range in $outer
+            ParallelStencil.@parallel $range $kernel
+        end
+        $(boundary_updates...)
+        ParallelStencil.@synchronize
+        $handle = HaloGrids.halo_exchange_start!($grid, $(fields...))
+        try
+            for $range in $inner
+                ParallelStencil.@parallel $range $kernel
+            end
+        finally
+            HaloGrids.halo_exchange_finish!($handle)
+        end
+    end
 end
 
 function hide_halo_communication_expr(caller::Module, args...; split::Bool=split_backend(caller))
@@ -41,9 +95,10 @@ function hide_halo_communication_expr(caller::Module, args...; split::Bool=split
     launch isa Expr && launch.head == :macrocall && launch.args[1] == Symbol("@parallel") && length(launch.args) == 4 || error("first statement must be `@parallel ranges kernel!(...)`")
     ranges, kernel = launch.args[3:4]
     width_expr = width === nothing ? :($(GlobalRef(@__MODULE__, :boundary_width))($(fields...))) : width
-    outer, inner, range, handle = gensym.((:outer, :inner, :range, :handle))
+    outer, inner = gensym.((:outer, :inner))
     widths, launch_ranges = gensym.((:widths, :ranges))
     partition_ranges = gensym(:partition_ranges)
+    schedule = split_backend(caller) ? split_on_streams : split_on_host
     return esc(quote
         $widths = $width_expr
         $launch_ranges = $ranges
@@ -56,19 +111,7 @@ function hide_halo_communication_expr(caller::Module, args...; split::Bool=split
             $partition_ranges = ParallelStencil.ParallelKernel.promote_ranges($launch_ranges)
             $outer = ParallelStencil.ParallelKernel.get_ranges_outer($widths, $partition_ranges)
             $inner = ParallelStencil.ParallelKernel.get_ranges_inner($widths, $partition_ranges)
-            for $range in $outer
-                ParallelStencil.@parallel $range $kernel
-            end
-            $(boundary_updates...)
-            ParallelStencil.@synchronize
-            $handle = HaloGrids.halo_exchange_start!($grid, $(fields...))
-            try
-                for $range in $inner
-                    ParallelStencil.@parallel $range $kernel
-                end
-            finally
-                HaloGrids.halo_exchange_finish!($handle)
-            end
+            $(schedule(kernel, outer, inner, boundary_updates, grid, fields))
         end
     end)
 end

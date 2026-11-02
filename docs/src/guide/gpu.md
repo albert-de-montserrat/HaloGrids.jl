@@ -18,21 +18,41 @@ update_halo!(g, T)
 
 ## Device selection
 
-HaloGrids does not choose a GPU for each rank. Select the device before
-allocating arrays, for example with `CUDA.device!(0)` when the job launcher
-exposes one GPU per rank (SLURM `--gpus-per-task=1`). If a rank can see several
-devices, determine its node-local rank and select a device from that rank before
-allocating arrays.
+With CUDA.jl or AMDGPU.jl loaded, the first [`topology`](@ref) call over more
+than one rank binds each rank to a GPU. A rank's device is its node-local rank
+among the ranks of the topology's parent communicator, modulo the number of GPUs
+the rank can see:
+
+- all GPUs of the node visible (SLURM `--gpus-per-node`): ranks on a node use
+  distinct GPUs while there are enough of them;
+- one GPU visible per rank (SLURM `--gpus-per-task=1`): every rank uses its own
+  GPU, device 0;
+- more ranks on a node than visible GPUs: ranks share GPUs round-robin.
+
+Later `topology` calls keep the device, even on another communicator, so arrays
+already allocated stay on the current device. Call `topology` before allocating
+device arrays. A single-rank run keeps the current device. To choose devices
+yourself, call `CUDA.device!` (or `AMDGPU.device_id!`) and pass
+`select_device=false` to every `topology` call:
+
+```julia
+CUDA.device!(my_device)
+t = topology((0, 0, 0); select_device=false)
+```
+
+The device is set for the calling task, as `CUDA.device!` does. Nothing is
+selected when the GPU package is loaded but not functional.
 
 ## Transport: host-staged or GPU-aware
 
-Halo strips are always packed and unpacked on the device. What happens between
-packing and unpacking depends on the grid:
+Halo strips are always packed and unpacked by device kernels. Where those
+kernels write and read, and what MPI sends and receives, depends on the grid:
 
 | `grid(...; gpu_aware_mpi=...)` | MPI sends and receives | Requirements |
 |---|---|---|
-| `false` (default) | host buffers; packed strips are copied device → host before sending and host → device after receiving | any MPI library |
-| `true` | the device buffers themselves | an MPI library built with CUDA or ROCm support |
+| `false` (default), CUDA | page-locked host buffers that the pack and unpack kernels access directly through their device mapping; no separate copy | any MPI library |
+| `false` (default), AMDGPU | host buffers; packed strips are copied device → host before sending and host → device after receiving | any MPI library |
+| `true` | device buffers | an MPI library built with CUDA or ROCm support |
 
 ```julia
 g = grid(t, (130, 130, 130); gpu_aware_mpi=true)
@@ -45,7 +65,8 @@ With `gpu_aware_mpi=true`:
   exchange.
 - Before MPI accesses the device buffers of a dimension, the exchange
   synchronizes the task's GPU stream, so the pack kernels and the previous
-  dimension's unpack kernels have finished.
+  dimension's unpack kernels have finished. CUDA's staged transport does the
+  same for its page-locked buffers.
 - CPU fields on the same grid are unaffected.
 - `update_halo!`, `halo_exchange_start!`/`halo_exchange_finish!`,
   `region=:faces`, and `@hide_halo_communication` all use the same transport.

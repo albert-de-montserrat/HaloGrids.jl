@@ -33,7 +33,7 @@ Base.ndims(::Topology{N}) where {N} = N
 
 """
     topology(dims::NTuple{N,Integer}; comm=MPI.COMM_WORLD, periods=ntuple(_->false,N),
-             disp=1, reorder=true) :: Topology{N}
+             disp=1, reorder=true, select_device=true) :: Topology{N}
 
 Build a Cartesian MPI process `Topology`. `dims` gives the desired number of
 processes along each dimension; an entry of `0` lets MPI choose (via
@@ -43,15 +43,25 @@ are supported.
 Each call creates its own new communicator (via `MPI.Cart_create`), even when
 given the same parent `comm` as another call — this is the actual mechanism
 that lets multiple `Topology`/`Grid` instances coexist without cross-talk.
+
+With CUDA.jl or AMDGPU.jl loaded and `comm` spanning more than one rank, the
+first such call in a process binds the calling task to GPU
+`mod(local_rank, ngpus)`, where `local_rank` is the rank's position among the
+ranks of `comm` on its node and `ngpus` the number of GPUs it can see. Later
+calls keep that device. Call `topology` before allocating device arrays, or
+pass `select_device=false` to keep a device chosen by the caller. Nothing is
+selected on a single rank or when the GPU package is not functional.
 """
 function topology(dims::NTuple{N,Integer};
                    comm::MPI.Comm = MPI.COMM_WORLD,
                    periods::NTuple{N,Bool} = ntuple(_ -> false, N),
                    disp::Integer = 1,
-                   reorder::Bool = true) where {N}
+                   reorder::Bool = true,
+                   select_device::Bool = true) where {N}
     N in (2, 3) || error("HaloGrids supports only 2D and 3D topologies; got N=$N from dims=$dims.")
     any(<(0), dims) && error("topology dims cannot be negative; got dims=$dims.")
     MPI.Initialized() || MPI.Init()
+    select_device && select_devices!(comm)
 
     nprocs = MPI.Comm_size(comm)
     newdims = Tuple(MPI.Dims_create(nprocs, collect(Int, dims)))

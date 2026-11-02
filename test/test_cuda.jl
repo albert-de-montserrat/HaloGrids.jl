@@ -26,6 +26,24 @@ const AWARE_MODES = MPI.has_cuda() ? (false, true) : (false,)
 rank == 0 && !MPI.has_cuda() &&
     println("test_cuda.jl: MPI is not CUDA-aware; skipping gpu_aware_mpi=true cases.")
 
+# Runs before any other `topology` call in this file: only the first call over
+# more than one rank selects a device.
+@testset "topology binds each rank to a node-local GPU" begin
+    initial = CUDA.deviceid(CUDA.device())
+    topology((0, 0); comm=comm, select_device=false)
+    @test CUDA.deviceid(CUDA.device()) == initial
+
+    topology((0, 0); comm=comm)
+    comm_l = MPI.Comm_split_type(comm, MPI.COMM_TYPE_SHARED, rank)
+    expected = MPI.Comm_size(comm) > 1 ? mod(MPI.Comm_rank(comm_l), length(CUDA.devices())) : initial
+    @test CUDA.deviceid(CUDA.device()) == expected
+
+    # A later topology whose communicator orders the ranks differently keeps the device.
+    reversed = MPI.Comm_split(comm, 0, -rank)
+    topology((0, 0); comm=reversed)
+    @test CUDA.deviceid(CUDA.device()) == expected
+end
+
 # Same analytic model as test_halo_exchange.jl's check_halo (see that file
 # for the full rationale on encoding position, not just rank, and why the
 # per-dimension source-index decomposition below is exact even at corners),
@@ -97,8 +115,9 @@ end
 
     @test check_halo_gpu(g, fA, 1:N, nlocal)
     @test check_halo_gpu(g, fB, 1:N, nlocal)
-    # Device buffers go to MPI directly, so the host staging buffers never grow.
-    aware && @test all(b -> all(isempty, b), g.excache.sendbufs) &&
+    # MPI gets the extension's own buffers (device buffers, or page-locked host
+    # buffers when staged), so the core's host buffers never grow.
+    @test all(b -> all(isempty, b), g.excache.sendbufs) &&
         all(b -> all(isempty, b), g.excache.recvbufs)
 end
 

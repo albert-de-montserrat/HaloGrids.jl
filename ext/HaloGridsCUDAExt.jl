@@ -2,11 +2,10 @@
 # code lives in src/CUDAExt/ so it reads like ordinary package source, not
 # extension boilerplate.
 #
-# Device selection is deliberately not done here: which GPU a rank uses is
-# entirely the caller's responsibility (call `CUDA.device!(...)` before
-# building arrays), same as Topology/Grid already don't manage any other
-# MPI-rank-to-resource assignment.
+# device.jl registers the GPU binding `topology` applies (node-local rank modulo
+# visible GPUs). The extension does not pick devices anywhere else.
 module HaloGridsCUDAExt
     include(joinpath(@__DIR__, "..", "src", "CUDAExt", "shared.jl"))
     include(joinpath(@__DIR__, "..", "src", "CUDAExt", "halo_exchange.jl"))
+    include(joinpath(@__DIR__, "..", "src", "CUDAExt", "device.jl"))
 end

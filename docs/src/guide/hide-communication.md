@@ -1,8 +1,7 @@
 # Hiding communication and boundary widths
 
-`@hide_halo_communication` schedules the outer part of a ParallelStencil
-kernel before halo exchange and the inner part while the final dimension's
-exchange is pending. `boundary_width=(bx, by, bz)` specifies how many
+`@hide_halo_communication` computes the outer part of a ParallelStencil
+kernel before halo exchange and the inner part while the exchange runs. `boundary_width=(bx, by, bz)` specifies how many
 **kernel points on each side of each dimension** belong to that outer part.
 The widths describe a computation split; the exchanged halo thickness still
 comes from `Field.halowidths`.
@@ -36,7 +35,7 @@ For one dimension of a launch range `1:12`, a width of `3` gives:
 Kernel index:    1  2  3 | 4  5  6  7  8  9 | 10 11 12
                  outer |       inner       |  outer
 Point count:       3   |         6         |    3
-Computed:       before | exchange pending  | before
+Computed:       before | during exchange   | before
 ```
 
 In multiple dimensions, the outer region is the shell around the inner box.
@@ -48,8 +47,8 @@ and edges are computed once, rather than once per face.
 
 The sketch uses a `14 × 12` local array with a one-point halo. The kernel
 updates its `12 × 10` owned region. Gray cells are the array's halos; orange
-cells are computed before exchange; blue cells are computed while the final
-exchange is pending. Increasing the computation widths leaves the gray halo
+cells are computed before exchange; blue cells are computed while the
+exchange runs. Increasing the computation widths leaves the gray halo
 unchanged. The same construction in 3D produces an outer shell and an inner
 rectangular box.
 
@@ -106,39 +105,34 @@ call. Subsequent statements run once as boundary updates:
 end
 ```
 
-When an inner box exists, the schedule is:
+When an inner box exists on a GPU backend, the schedule uses ParallelStencil's
+streams:
 
 ```text
-Compute outer slabs
-        |
-Apply boundary updates; synchronize ParallelStencil
-        |
-halo_exchange_start!
-  exchange x completely
-  exchange y completely
-  pack and start z exchange
-        |
-Compute inner box  <---- z exchange is pending
-        |
-halo_exchange_finish!: wait and unpack z
+wait for work queued on the task's stream
+outer slabs on high-priority streams; wait for them
+  |-- low-priority stream:   inner box
+  |-- high-priority stream:  boundary updates, then update_halo! (x, y, z in order)
+wait for both streams; restore the task's stream
 ```
 
-This sketch assumes a 3D topology and the macro's default dimension order
-`(1, 2, 3)`. In 2D, x completes inside `start!`, and y is the pending
-dimension. Earlier dimensions complete before later ones are packed so that
-corner data propagates correctly. The macro does not overlap all dimensions
-at once.
+The exchange is the ordinary blocking `update_halo!`: dimensions complete in
+order, so corner data propagates, and the whole exchange (every dimension)
+runs while the inner box computes. The high priority lets the boundary
+updates and the small pack and unpack kernels start while the inner box
+occupies the device. The task's stream is restored in a `finally` clause, and
+the macro returns only after the exchange and the inner box have finished.
 
-The synchronization before packing ensures that the outer values are ready,
-including on a device backend. `finish!` runs in a `finally` clause, so an
-exception in the inner launch still completes the exchange. Only one exchange
-may be unfinished per grid.
+The split API ([`halo_exchange_start!`](@ref) / [`halo_exchange_finish!`](@ref))
+works differently: with one stream, only the last dimension of a full
+exchange can be pending while other work runs. See
+[Halo exchange](./halo-exchange.md).
 
 ## Conditions for a correct split
 
 The outer computation must produce every updated value that halo packing
-will send. The inner computation must be independent of the pending receive
-halos, and must not change values that belong to the communication boundary.
+will send. The inner computation must be independent of the halos being
+received, and must not change values that belong to the communication boundary.
 Choose widths that cover the packed interior strips **under your kernel's
 index mapping**. For the simple shifted owned-region mapping above, widths
 at least `overlaps - halowidths` (the halo width, for default overlaps) cover
@@ -159,9 +153,9 @@ flux arrays. Each output point can then be computed independently. Splitting
 a stencil that overwrites the same neighbor values it reads can change its
 result; a width choice alone does not make such a kernel safe.
 
-Boundary statements must update only boundary data and must not read values
-that the inner kernel has yet to produce. They run after the outer kernels
-and before packing. Physical boundary kernels may run on every rank when
+Boundary statements must update only boundary data and must not read or
+write values that the inner kernel writes: they run after the outer kernels
+and before packing, while the inner box computes. Physical boundary kernels may run on every rank when
 subsequent halo exchange replaces provisional values at internal interfaces;
 nonperiodic walls retain the solver's imposed values. Boundary dependencies
 still need to be checked, including edges and corners.
@@ -253,7 +247,7 @@ kernel to overlap it. Larger widths delay the start of exchange and reduce
 the remaining inner work. Kernel launch overhead, slab shapes, cache behavior,
 thread count, and device execution can change the balance. The asymmetric
 choice `(16, 2, 2)` gives x a wider computation boundary; it does not change
-the exchange order or make x communication overlap the inner kernel.
+the exchange order.
 
 Use the same local size, rank layout, thread count, and iteration count when
 comparing widths. Warm up kernels and exchanges, compare repeated timings,
@@ -262,11 +256,10 @@ and check the numerical result against a blocking reference. Changing
 mathematical pointwise update when the dependency conditions above hold and
 the width is at least the inferred default.
 
-Compare with the blocking implementation as well. A pending MPI request
-does not guarantee that transport progresses during Julia computation;
-progress depends on the MPI implementation. Device extensions also stage
-data through host buffers around host-only MPI transport. The schedule
-allows overlap, but a speedup must be measured for the actual workload.
+Compare with the blocking implementation as well. The split adds kernel
+launches and stream synchronizations, and without GPU-aware MPI the exchange
+also passes through host memory. The schedule allows overlap, but a speedup
+must be measured for the actual workload.
 
 ## Runnable ParallelStencil example
 

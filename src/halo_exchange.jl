@@ -13,11 +13,20 @@ active.
 
 The first nonempty statement must be exactly one explicitly ranged
 `@parallel` call. The macro partitions `ranges` into disjoint outer slabs and
-an inner box, launches the kernel over every outer slab, executes the remaining
-statements as boundary updates, synchronizes ParallelStencil, starts halo
-exchange for `fields`, launches the same kernel over the inner box, and finally
-finishes the exchange. `halo_exchange_finish!` runs from a `finally` clause if
-the inner launch throws.
+an inner box. On a GPU backend (CUDA or AMDGPU) it then:
+
+1. waits for work already queued on the task's stream;
+2. launches the kernel over the outer slabs on ParallelStencil's high-priority
+   streams and waits for them;
+3. launches the kernel over the inner box on a low-priority stream, without
+   waiting;
+4. on a high-priority stream, executes the remaining statements as boundary
+   updates and a blocking `update_halo!` for `fields`, so every exchange
+   dimension, in order, runs while the inner box computes;
+5. waits for the exchange and the inner box, and restores the task's stream
+   (also when a boundary update or the exchange throws).
+
+The macro returns with all of this work complete.
 
 By default the partition width is the componentwise maximum of the exchanged
 fields' `overlaps - halowidths` (their halo widths, for default overlaps): the
@@ -34,15 +43,14 @@ requires every range to start at `1`.
 The macro takes the same blocking schedule whenever the calling module
 initialized ParallelStencil with a CPU backend (`Threads` or `Polyester`), as
 ParallelStencil's own `@hide_communication` does. CPU kernel launches are
-synchronous, and the thin outer slabs cost more than the final dimension's
-exchange can hide. Widths and ranges are still validated.
+synchronous, so a split would only add thin-slab launches. Widths and ranges
+are still validated.
 
 The boundary statements must update only data outside the inner box and must
-not depend on unfinished inner values. They run before packing and are useful
-for physical boundary conditions. Halo exchange then overwrites provisional
-boundary values on internal process interfaces. As with
-`halo_exchange_start!`, only the final Cartesian dimension remains pending and
-can overlap the inner launch; earlier dimensions finish synchronously.
+not read values the inner box writes: on a GPU backend they run while the
+inner box computes. They run before packing and are useful for physical
+boundary conditions. Halo exchange then overwrites provisional boundary
+values on internal process interfaces.
 """
 macro hide_halo_communication(args...)
     ext = Base.get_extension(HaloGrids, :HaloGridsParallelStencilExt)
