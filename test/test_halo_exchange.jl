@@ -193,10 +193,12 @@ end
     small = field(zeros(6, 6); halowidths=(3, 1))     # 6 + 3 > 6 in dim 1
     @test_throws ErrorException update_halo!(g, small; dims=(1,), region)
     update_halo!(g, small; dims=(2,), region)         # dim 2 is fine
-    wide = field(zeros(6, 6); overlaps=(4, 2))        # 4 + 1 <= 6
+    # With the shape rule `size - overlaps == nlocal - 2*halowidths`,
+    # `overlaps + halowidths <= size` reduces to `nlocal >= 3*halowidths`.
+    wide = field(zeros(8, 6); overlaps=(4, 2))        # 4 + 1 <= 8
     update_halo!(g, wide; region)
-    tight = field(zeros(6, 6); overlaps=(6, 2))       # 6 + 1 > 6
-    @test_throws ErrorException update_halo!(g, tight; region)
+    mismatched = field(zeros(6, 6); overlaps=(4, 2))  # 6 - 4 != 6 - 2
+    @test_throws "expected size (8, 6)" update_halo!(g, mismatched; region)
     @test !g.excache.pending
 
     # No rank communicates in a non-periodic single-rank dimension: no check there.

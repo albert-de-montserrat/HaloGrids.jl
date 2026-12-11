@@ -13,6 +13,7 @@ JustRelax's staggered fields do not all meet that condition.
 |---|---|---|
 | `init_global_grid(...)` | `topology(...); grid(t, nlocal)` | Supply dimensionality, communicator, and periodicity explicitly. |
 | `update_halo!(A)` | `update_halo!(g, A)` | Shape equal to `g.nlocal`; default halo width 1 and overlap 2. |
+| `update_halo!(Vx, Vy, P)` with staggered arrays | `update_halo!(g, Vx, Vy, P)` or `field(g, Vx)` | `g.nlocal` is the base size (`nx, ny`); overlaps are inferred as `2*halowidths + size(A) - g.nlocal`, matching `o_A` below for `o = 2h`. Arrays smaller than `g.nlocal` are rejected. |
 | Per-array halo width and overlap | `field(A; halowidths=(2,2), overlaps=(4,4))` | `overlaps` is the array overlap `o_A` below; it defaults to `2*halowidths`. |
 | `nx_g()`, `x_g(...)`, etc. | Explicit `(Grid, Field)` coordinate helpers | Verify rank stride and physical origin too. |
 
@@ -36,17 +37,20 @@ With JustRelax's usual `init_global_grid(nx, ny, 1)` defaults (`o=2`,
 | Field | Array size | Effective overlap | Bare-array migration |
 |---|---|---|---|
 | `stokes.viscosity.η`, `ητ` | `(nx, ny)` | `(2,2)` | Exchange ranges match. |
-| `stokes.τ.xy`, vertex normal stresses, `ηv` | `(nx+1, ny+1)` | `(3,3)` | `overlaps=(3,3)` on a grid of its own shape. |
-| `stokes.V.Vx` | `(nx+1, ny+2)` | `(3,4)` | `overlaps=(3,4)` on a grid of its own shape. |
-| `stokes.V.Vy` | `(nx+2, ny+1)` | `(4,3)` | `overlaps=(4,3)` on a grid of its own shape. |
-| `thermal.T` | `(nx+2, ny+2)` | `(4,4)` | `overlaps=(4,4)` on a grid of its own shape. |
+| `stokes.τ.xy`, vertex normal stresses, `ηv` | `(nx+1, ny+1)` | `(3,3)` | Inferred on `grid(t, (nx, ny))`. |
+| `stokes.V.Vx` | `(nx+1, ny+2)` | `(3,4)` | Inferred on `grid(t, (nx, ny))`. |
+| `stokes.V.Vy` | `(nx+2, ny+1)` | `(4,3)` | Inferred on `grid(t, (nx, ny))`. |
+| `thermal.T` | `(nx+2, ny+2)` | `(4,4)` | Inferred on `grid(t, (nx, ny))`. |
 
 For example, at `nx=8`, a vertex array has length 9. The old low/high
 send indices are `3` and `7`. HaloGrids with width 1 and the default
 `overlaps=(2,)` sends indices `2` and `8`; `overlaps=(3,)` restores `3`
 and `7`. A rank-constant test cannot detect this shift.
 
-Each distinct shape still needs its own grid to satisfy shape validation.
+One grid with `nlocal = (nx, ny)` accepts all of these shapes: a bare array
+passed to `update_halo!(g, ...)` gets its overlaps from `field(g, A)`, and an
+explicit `field(A; overlaps)` must satisfy
+`size(A,d) - overlaps[d] == nlocal[d] - 2*halowidths[d]`.
 Increasing halo width instead of overlap changes the receive region and
 number of exchanged cells, so it is not an equivalent migration. The old
 rank stride is `n-o`; HaloGrids uses `m-overlaps`, which is the same when
@@ -69,9 +73,16 @@ f = field(A; halowidths=(1, 1))
 update_halo!(g, f)
 ```
 
+Staggered arrays share the same grid:
+
+```julia
+nx, ny = 8, 6
+g = grid(t, (nx, ny))
+Vx, Vy, P = zeros(nx + 1, ny + 2), zeros(nx + 2, ny + 1), zeros(nx, ny)
+update_halo!(g, Vx, Vy, P)   # overlaps (3,4), (4,3), (2,2)
+```
+
 This demonstrates the exchange API, not a complete JustRelax solver port.
-Converting `_solve_VS!` also requires resolving its vertex stress and
-velocity layouts. A grid based on viscosity cannot accept all their shapes.
 
 When migrating an existing communicator, explicitly preserve its process
 dimensions and periodicity. JustRelax's 2D `IGG` originates from a 3D MPI
@@ -82,7 +93,7 @@ mapping if reordering is enabled.
 
 ## Multiple grids and coordinates
 
-Each distinct array shape needs its own grid. Grids can share a topology
+Arrays whose shapes differ only by staggering share one grid. Grids can share a topology
 for completed, sequential exchanges. Independent concurrent exchanges need
 separate topologies with separate communicators; per-grid caches do not
 isolate MPI tags.

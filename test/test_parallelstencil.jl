@@ -50,18 +50,20 @@ function run_tests()
             @test A == B
         end
     end
-    # The sent strip is `overlaps - halowidths` deep, so the default width must
-    # cover it; a width of `halowidths` alone sends stale cells.
+    # The default width is the maximum overlap, which keeps the inner launch off
+    # every sent cell whether the kernel writes `A[ix]` or `A[ix + halowidths]`.
     @testset "2D default width with overlaps > 2*halowidths" begin
         t = topology((0, 0); periods=(true, true))
-        n, ol = 10, 4
-        g = grid(t, (n, n))
+        n, ol = 12, 4
+        g = grid(t, (n, n) .- (ol - 2))
         f = field(fill(Float64(t.rank), n, n); overlaps=(ol, ol))
         reference = field(copy(f.data); overlaps=(ol, ol))
         ranges = (1:n-2, 1:n-2)
         ext = Base.get_extension(HaloGrids, :HaloGridsParallelStencilExt)
-        @test ext.boundary_width(f) == (ol - 1, ol - 1)
-        @test ext.boundary_width(zeros(n, n)) == (1, 1)
+        @test ext.boundary_width(g, f) == (ol, ol)
+        @test ext.boundary_width(g, zeros(n - ol + 2, n - ol + 2)) == (2, 2)
+        @test ext.boundary_width(g, zeros(n, n)) == (ol, ol)
+        @test ext.can_overlap(ext.boundary_width(g, f), ranges)
         for _ in 1:2
             @parallel ranges increment_owned!(reference.data)
             @synchronize

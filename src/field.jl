@@ -12,10 +12,9 @@ different calls.
 `halowidths[d]` is the number of boundary cells, in dimension `d`, that are
 exchanged with neighbors: the outer `halowidths[d]` cells on each side of the
 local array are treated as halo (overwritten on receive), and the adjacent
-interior cells of the same width are what gets sent to the neighbor. This
-replaces the old package's separate `overlaps`/`halowidths` pair with a single
-concept: there is no grid-wide default and no notion of a halo wider than what
-each field itself declares.
+interior cells of the same width are what gets sent to the neighbor. There is
+no grid-wide default and no notion of a halo wider than what each field itself
+declares.
 
 `overlaps[d]` is the number of array lines, including the halo, that
 neighboring ranks share in dimension `d`. It defaults to `2*halowidths[d]`
@@ -36,12 +35,13 @@ end
 Wrap array `A` as a `Field` with the given per-dimension `halowidths`, defaulting
 to a width of `1` in every dimension (the common case for a single-cell-wide
 stencil). Requires, for every dimension `d`: `halowidths[d] >= 1` and
-`2*halowidths[d] <= size(A,d)` (the local array must be at least wide enough to
-hold two non-overlapping halo copies — one sent, one received — in every
-dimension) and `2*halowidths[d] <= overlaps[d] <= size(A,d)`. `eltype(A)`
-must be a bits type.
+`2*halowidths[d] <= size(A,d)` (so the two received halo strips, low and
+high, do not overlap) and `2*halowidths[d] <= overlaps[d] <= size(A,d)`.
+`eltype(A)` must be a bits type. Separating the sent cells from the received
+ones needs `overlaps[d] + halowidths[d] <= size(A,d)`; that is checked at
+exchange time, and only for dimensions that communicate.
 
-This default lives here, on the constructor, and nowhere else — there is still
+This default lives here, on the constructor, and nowhere else — there is
 no grid-wide or package-wide halowidths default stored anywhere, so different
 `Field`s (even wrapping the same array in different calls) remain free to use
 different widths. This is what lets [`update_halo!`](@ref)'s bare-`AbstractArray`
@@ -59,7 +59,7 @@ function field(
         hw[d] >= 1 || error("halowidths[$d]=$(hw[d]) must be >= 1.")
         2 * hw[d] <= size(A, d) || error(
             "halowidths[$d]=$(hw[d]) is too large for size(A,$d)=$(size(A,d)): " *
-            "need 2*halowidths[$d] <= size(A,$d) so the sent and received halo " *
+            "need 2*halowidths[$d] <= size(A,$d) so the low and high halo " *
             "strips don't overlap.")
         ol[d] >= 2 * hw[d] || error(
             "overlaps[$d]=$(ol[d]) must be >= 2*halowidths[$d]=$(2 * hw[d]).")

@@ -24,14 +24,28 @@ end
     @test_throws Exception grid(t, (4, -1))
 end
 
-@testset "grid centering coherence checks" begin
+@testset "grid centered accepts any nlocal parity" begin
     t = topology((0, 0); comm=comm)
-    # origin_on_vertex=true needs even nlocal to center.
-    @test_throws Exception grid(t, (5, 4); origin_on_vertex=true, centered=(true, false))
-    grid(t, (4, 4); origin_on_vertex=true, centered=(true, false))  # even nlocal: ok
-    # origin_on_vertex=false (default) needs odd nlocal to center.
-    @test_throws Exception grid(t, (4, 4); centered=(true, false))
-    grid(t, (5, 4); centered=(true, false))  # odd nlocal: ok
+    for nl in (4, 5), onv in (false, true)
+        @test grid(t, (nl, 4); origin_on_vertex=onv, centered=(true, false)).centered == (true, false)
+    end
+end
+
+@testset "field(grid, A) rejects a halo width too large for the grid" begin
+    g = grid(topology((1, 1); comm=MPI.COMM_SELF), (3, 6))
+    @test_throws "grid.nlocal[1]=3 is smaller than 2*halowidths[1]=4" field(g, zeros(3, 6); halowidths=(2, 2))
+end
+
+@testset "grid global_size rejects nlocal < 3*halowidths in a communicating dimension" begin
+    t1 = topology((1, 1); comm=MPI.COMM_SELF, periods=(true, false))
+    # Periodic: nlocal = 1 + 2*2 = 5 < 6.
+    @test_throws "needs nlocal[1] >= 3*halowidths[1]=6" grid(t1, (1, 4); global_size=true, halowidths=(2, 2))
+    # Non-periodic single rank does not communicate: nglobal = 2*halowidths is fine.
+    @test grid(t1, (4, 4); global_size=true, halowidths=(2, 2)).nlocal == (8, 4)
+    t = topology((0, 0); comm=comm)
+    if t.dims[1] > 1
+        @test_throws "needs nlocal[1] >= 3*halowidths[1]=6" grid(t, (4, 8); global_size=true, halowidths=(2, 1))
+    end
 end
 
 @testset "grid global_size derives nlocal from a global domain size (N=$N, periods=$periods)" for N in (2, 3),

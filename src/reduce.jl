@@ -9,7 +9,9 @@ communicator, using reduction operator `op` (e.g. `+`, `max`, `min`, or any
 other operator `MPI.Reduce` accepts). The reduced result is returned on rank
 `root`; the return value on every other rank is whatever `MPI.Reduce` itself
 returns there (not meaningful — use [`global_allreduce`](@ref) if every rank
-needs the answer).
+needs the answer). For sums and products,
+results for floating-point element types depend on MPI's reduction order and
+may differ in the last bits between runs and rank counts; integer results are exact.
 
 This is the scalar-diagnostic counterpart to [`gather!`](@ref): where `gather!`
 assembles whole per-rank arrays into one global array, `global_reduce` combines
@@ -33,7 +35,9 @@ global_reduce(grid::Grid, val, op; root::Integer = 0) = global_reduce(grid.topol
 Like [`global_reduce`](@ref), but the reduced result is returned on every
 rank instead of only `root`. Use this for values every rank needs to keep
 going — a global CFL timestep bound, a global convergence check — rather
-than a value only meant for logging/output on one rank.
+than a value only meant for logging/output on one rank. For sums and products,
+results for floating-point element types depend on MPI's reduction order and
+may differ in the last bits between runs and rank counts; integer results are exact.
 """
 function global_allreduce(topology::Topology, val, op)
     return MPI.Allreduce(val, op, topology.comm)
@@ -50,7 +54,9 @@ global_allreduce(grid::Grid, val, op) = global_allreduce(grid.topology, val, op)
 or a convergence residual, a global min for a stability bound). Every rank
 gets the result. `global_max`/`global_min` return `NaN` if any rank passes
 `NaN`. For a reduction only rank `root` needs, or any other operator, use
-[`global_reduce`](@ref)/[`global_allreduce`](@ref) directly.
+[`global_reduce`](@ref)/[`global_allreduce`](@ref) directly. For `global_sum`,
+results for floating-point element types depend on MPI's reduction order and
+may differ in the last bits between runs and rank counts; integer results are exact.
 """
 global_sum(topology_or_grid, val) = global_allreduce(topology_or_grid, val, +)
 global_max(topology_or_grid, val) = global_allreduce(topology_or_grid, val, max)
@@ -96,7 +102,9 @@ maximum absolute value instead (the ℓ∞ norm) via `global_max`, since *that*
 one is directly combinable, and since the general `sum(abs(x)^p, A)` formula
 is not numerically meaningful at `p=Inf`. `p=-Inf` gives the global minimum
 absolute value. Other `p <= 0` are rejected. Integer data is converted to
-floating point before powering, so it cannot overflow.
+floating point before powering, so it cannot overflow. For finite `p` the
+result depends on MPI's reduction order and may differ in the last bits
+between runs and rank counts.
 """
 function global_norm(topology::Topology, A, p::Real = 2)
     p == Inf && return global_max(topology, float(maximum(abs, A)))
