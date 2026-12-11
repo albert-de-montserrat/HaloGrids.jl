@@ -13,11 +13,20 @@ active.
 
 The first nonempty statement must be exactly one explicitly ranged
 `@parallel` call. The macro partitions `ranges` into disjoint outer slabs and
-an inner box, launches the kernel over every outer slab, executes the remaining
-statements as boundary updates, synchronizes ParallelStencil, starts halo
-exchange for `fields`, launches the same kernel over the inner box, and finally
-finishes the exchange. `halo_exchange_finish!` runs from a `finally` clause if
-the inner launch throws.
+an inner box. On a GPU backend (CUDA or AMDGPU) it then:
+
+1. waits for work already queued on the task's stream;
+2. launches the kernel over the outer slabs on ParallelStencil's high-priority
+   streams and waits for them;
+3. launches the kernel over the inner box on a low-priority stream, without
+   waiting;
+4. on a high-priority stream, executes the remaining statements as boundary
+   updates and a blocking `update_halo!` for `fields`, so every exchange
+   dimension, in order, runs while the inner box computes;
+5. waits for the exchange and the inner box, and restores the task's stream
+   (also when a boundary update or the exchange throws).
+
+The macro returns with all of this work complete.
 
 By default the partition width is the componentwise maximum of the exchanged
 fields' `overlaps` (`2*halowidths` for default overlaps). That width is safe for
@@ -34,17 +43,22 @@ boundary updates, synchronizes, and performs a blocking `update_halo!`.
 ParallelStencil's automatic partitioner also
 requires every range to start at `1`.
 
+The macro takes the same blocking schedule whenever the calling module
+initialized ParallelStencil with a CPU backend (`Threads` or `Polyester`), as
+ParallelStencil's own `@hide_communication` does. CPU kernel launches are
+synchronous, so a split would only add thin-slab launches. Widths and ranges
+are still validated.
+
 The boundary statements must update only data outside the inner box and must
-not depend on unfinished inner values. They run before packing and are useful
-for physical boundary conditions. Halo exchange then overwrites provisional
-boundary values on internal process interfaces. As with
-`halo_exchange_start!`, only the final Cartesian dimension remains pending and
-can overlap the inner launch; earlier dimensions finish synchronously.
+not read values the inner box writes: on a GPU backend they run while the
+inner box computes. They run before packing and are useful for physical
+boundary conditions. Halo exchange then overwrites provisional boundary
+values on internal process interfaces.
 """
 macro hide_halo_communication(args...)
     ext = Base.get_extension(HaloGrids, :HaloGridsParallelStencilExt)
     ext === nothing && error("@hide_halo_communication requires ParallelStencil")
-    return ext.hide_halo_communication_expr(args...)
+    return ext.hide_halo_communication_expr(__module__, args...)
 end
 
 """
@@ -276,9 +290,9 @@ end
     f = fields[1]
     len = halo_length(f, dim)
     # My low halo (slot 1) is filled by my lo-neighbor's *high*-direction send.
-    has_neighbor(lo) && MPI.Irecv!(recvbuf(cache, i, 1, eltype(f), len), comm, cache.reqs[i, 1, 1]; source=lo, tag=EXCHANGE_TAG_HI)
+    has_neighbor(lo) && MPI.Irecv!(mpi_recvbuf(cache, i, 1, eltype(f), len, f.data), comm, cache.reqs[i, 1, 1]; source=lo, tag=EXCHANGE_TAG_HI)
     # My high halo (slot 2) is filled by my hi-neighbor's *low*-direction send.
-    has_neighbor(hi) && MPI.Irecv!(recvbuf(cache, i, 2, eltype(f), len), comm, cache.reqs[i, 2, 1]; source=hi, tag=EXCHANGE_TAG_LO)
+    has_neighbor(hi) && MPI.Irecv!(mpi_recvbuf(cache, i, 2, eltype(f), len, f.data), comm, cache.reqs[i, 2, 1]; source=hi, tag=EXCHANGE_TAG_LO)
     post_irecv!(cache, Base.tail(fields), dim, lo, hi, comm, i + 1)
     return nothing
 end
@@ -287,18 +301,18 @@ end
 @inline function post_isend!(cache, fields::Tuple, dim, lo, hi, comm, i)
     f = fields[1]
     len = halo_length(f, dim)
-    # MPI always sends from the host sendbuf; stage_send! is a no-op for CPU
-    # fields (pack_target already wrote there) and a device->host copy for GPU
-    # fields (pack_target wrote to a device buffer instead) — see backend.jl.
+    # stage_send! is a no-op for CPU fields (pack_target already wrote to the
+    # MPI buffer) and for GPU-aware MPI, and a device->host copy otherwise —
+    # see backend.jl.
     # Slot 1 = my own low-side strip, heading to my lo-neighbor: a low-direction send.
     if has_neighbor(lo)
         stage_send!(cache, i, 1, eltype(f), len, f.data)
-        MPI.Isend(sendbuf(cache, i, 1, eltype(f), len), comm, cache.reqs[i, 1, 2]; dest=lo, tag=EXCHANGE_TAG_LO)
+        MPI.Isend(mpi_sendbuf(cache, i, 1, eltype(f), len, f.data), comm, cache.reqs[i, 1, 2]; dest=lo, tag=EXCHANGE_TAG_LO)
     end
     # Slot 2 = my own high-side strip, heading to my hi-neighbor: a high-direction send.
     if has_neighbor(hi)
         stage_send!(cache, i, 2, eltype(f), len, f.data)
-        MPI.Isend(sendbuf(cache, i, 2, eltype(f), len), comm, cache.reqs[i, 2, 2]; dest=hi, tag=EXCHANGE_TAG_HI)
+        MPI.Isend(mpi_sendbuf(cache, i, 2, eltype(f), len, f.data), comm, cache.reqs[i, 2, 2]; dest=hi, tag=EXCHANGE_TAG_HI)
     end
     post_isend!(cache, Base.tail(fields), dim, lo, hi, comm, i + 1)
     return nothing
@@ -330,6 +344,7 @@ function exchange_dim!(g::Grid{N}, fields::Tuple, dim::Integer; overlap::Bool) w
         handle = ExchangeHandle{N,typeof(fields)}(g, fields, dim, true)
         overlap || unpack_dim!(g, fields, dim)
     else
+        prepare_mpi_fields!(cache, fields)
         post_irecv!(cache, fields, dim, lo, hi, g.topology.comm, 1)
         post_isend!(cache, fields, dim, lo, hi, g.topology.comm, 1)
         handle = ExchangeHandle{N,typeof(fields)}(g, fields, dim, false)
@@ -358,9 +373,8 @@ unpack_dim!(g::Grid, fields::Tuple, dim::Integer) = (unpack_dim_r!(g.excache, fi
 @inline function wait_recvs_and_unpack_r!(cache, fields::Tuple, dim, lo, hi, i)
     f = fields[1]
     len = halo_length(f, dim)
-    # MPI always receives into the host recvbuf; stage_recv! is a no-op for CPU
-    # fields (unpack_source is already that buffer) and a host->device copy for
-    # GPU fields (unpack_source is a separate device buffer) — see backend.jl.
+    # stage_recv! is a no-op for CPU fields (unpack_source is the MPI buffer)
+    # and for GPU-aware MPI, and a host->device copy otherwise — see backend.jl.
     if has_neighbor(lo)
         MPI.Wait(cache.reqs[i, 1, 1])
         stage_recv!(cache, i, 1, eltype(f), len, f.data)

@@ -16,6 +16,8 @@ JustRelax's staggered fields do not all meet that condition.
 | `update_halo!(Vx, Vy, P)` with staggered arrays | `update_halo!(g, Vx, Vy, P)` or `field(g, Vx)` | `g.nlocal` is the base size (`nx, ny`); overlaps are inferred as `2*halowidths + size(A) - g.nlocal`, matching `o_A` below for `o = 2h`. Arrays smaller than `g.nlocal` are rejected. |
 | Per-array halo width and overlap | `field(A; halowidths=(2,2), overlaps=(4,4))` | `overlaps` is the array overlap `o_A` below; it defaults to `2*halowidths`. |
 | `nx_g()`, `x_g(...)`, etc. | Explicit `(Grid, Field)` coordinate helpers | Verify rank stride and physical origin too. |
+| `IGG_CUDAAWARE_MPI=1` / `IGG_ROCMAWARE_MPI=1` | `grid(t, nlocal; gpu_aware_mpi=true)` | Per grid instead of per process, and for all dimensions (no `_DIMX`/`_DIMY`/`_DIMZ` variants); `grid` throws unless `MPI.has_cuda()` or `MPI.has_rocm()` is `true`. See [GPU arrays and GPU-aware MPI](./gpu.md). |
+| `init_global_grid(...; select_device=true)` | `topology(...)` (default `select_device=true`) | Same node-local-rank rule, but more ranks than visible GPUs share devices instead of erroring; nothing is selected on a single rank. Call `topology` before allocating device arrays. |
 
 ## Check overlap and rank stride
 

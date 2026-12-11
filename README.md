@@ -94,7 +94,8 @@ Loading ParallelStencil enables `@hide_halo_communication`, which computes
 outer kernel slabs before exchange and an inner box while communication is
 pending. `boundary_width=(bx, by, bz)` gives the computation thickness at
 **each side** of each dimension. It leaves `Field.halowidths` and message sizes
-unchanged. Small launch ranges use a full-kernel, blocking-exchange fallback.
+unchanged. Small launch ranges and CPU backends (`Threads`, `Polyester`) use a
+full-kernel, blocking-exchange fallback.
 See [hiding communication and boundary widths](docs/src/guide/hide-communication.md)
 for sketches, safe kernel patterns, and worked `32³`/`64³` examples.
 
@@ -114,10 +115,13 @@ Extensions activate when their corresponding packages are loaded:
 | HDF5 | Saving and loading distributed fields in a shared HDF5 file |
 | WriteVTK | Saving distributed fields as parallel ParaView (pvtk) files |
 
-GPU packing and unpacking use device buffers, with host staging around MPI
-transport. The application selects each rank's device; CUDA/ROCm-aware MPI
-transport is outside the current implementation. HDF5 I/O uses ranks in turn
-and does not require a parallel-HDF5 build. Parallel VTK I/O is write-only
+GPU packing and unpacking run on the device. By default MPI transport goes
+through host memory: CUDA kernels pack directly into page-locked host buffers,
+AMDGPU copies device buffers to host buffers. With a CUDA- or ROCm-aware MPI library,
+`grid(...; gpu_aware_mpi=true)` passes device buffers to MPI directly (tested
+for CUDA with Open MPI 5 and UCX). On more than one rank, `topology` binds each rank
+to a GPU by its node-local rank.
+HDF5 I/O uses ranks in turn and does not require a parallel-HDF5 build. Parallel VTK I/O is write-only
 (no `load_pvtk!`); every rank writes its own independent file, so unlike
 HDF5 it needs no shared-file write coordination.
 
