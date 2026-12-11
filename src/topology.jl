@@ -9,9 +9,9 @@ value threaded explicitly through calls, which is what makes multiple concurrent
 grids of different sizes work by construction rather than by careful discipline.
 
 Fields:
-- `comm::MPI.Comm`: the Cartesian communicator (a fresh communicator derived from
-  the input `comm`, never shared with another `Topology`, even one built from the
-  same parent communicator).
+- `comm::MPI.Comm`: the Cartesian communicator. `topology(dims; comm)` and
+  `subtopology` create a fresh one, never shared with another `Topology`;
+  `topology(comm_cart)` stores the caller's communicator itself.
 - `dims::NTuple{N,Int}`: number of ranks along each dimension.
 - `periods::NTuple{N,Bool}`: periodicity of each dimension.
 - `rank::Int`: this process's rank within `comm`.
@@ -65,11 +65,40 @@ function topology(dims::NTuple{N,Integer};
     nprocs = MPI.Comm_size(comm)
     newdims = Tuple(MPI.Dims_create(nprocs, collect(Int, dims)))
     comm_cart = MPI.Cart_create(comm, collect(Int, newdims); periodic=collect(periods), reorder=reorder)
-    rank = MPI.Comm_rank(comm_cart)
-    coords = Tuple(Int.(MPI.Cart_coords(comm_cart)))
-    neighbors = ntuple(d -> Int.(MPI.Cart_shift(comm_cart, d - 1, 1)), N)
+    return topology(comm_cart; select_device=false)::Topology{N}
+end
 
-    return Topology{N}(comm_cart, newdims, periods, rank, coords, neighbors)
+"""
+    topology(comm_cart::MPI.Comm; select_device=true) :: Topology{N}
+
+Build a `Topology` from an existing Cartesian communicator `comm_cart` (e.g. one
+created by `MPI.Cart_create`, or the communicator of an ImplicitGlobalGrid
+setup). Dimensions, periodicity, coordinates and neighbors are read from
+`comm_cart`; `N` is its number of dimensions and must be 2 or 3.
+
+The returned `Topology` stores `comm_cart` itself, not a duplicate, and the
+caller keeps ownership of it. MPI tags are therefore not isolated from other
+users of `comm_cart`: two `Topology`s (or other code) sharing this communicator
+must not have exchanges in flight at the same time.
+
+`select_device` behaves as in `topology(dims; ...)`, with `comm_cart` as the
+communicator.
+"""
+function topology(comm_cart::MPI.Comm; select_device::Bool = true)
+    MPI.Initialized() || MPI.Init()
+    status = Ref{Cint}()
+    MPI.API.MPI_Topo_test(comm_cart, status)  # MPI.jl has no high-level wrapper
+    status[] == MPI.API.MPI_CART[] ||
+        error("topology(comm_cart) requires a Cartesian communicator (e.g. from MPI.Cart_create); got a communicator without Cartesian topology.")
+    N = MPI.Cartdim_get(comm_cart)
+    N in (2, 3) || error("HaloGrids supports only 2D and 3D topologies; got N=$N from a Cartesian communicator.")
+    select_device && select_devices!(comm_cart)
+
+    dims, periods, coords = MPI.Cart_get(comm_cart)
+    rank = MPI.Comm_rank(comm_cart)
+    neighbors = ntuple(d -> Int.(MPI.Cart_shift(comm_cart, d - 1, 1)), N)
+    return Topology{N}(comm_cart, ntuple(d -> Int(dims[d]), N), ntuple(d -> periods[d] != 0, N),
+                       rank, ntuple(d -> Int(coords[d]), N), neighbors)
 end
 
 """
@@ -86,14 +115,7 @@ Collective over `t.comm`.
 function subtopology(t::Topology{N}, keep::NTuple{N,Bool}) where {N}
     M = count(keep)
     M in (2, 3) || error("subtopology must keep 2 or 3 dimensions; got keep=$keep.")
-    comm_sub = MPI.Cart_sub(t.comm, collect(keep))
-    kept = findall(keep)
-    rank = MPI.Comm_rank(comm_sub)
-    neighbors = ntuple(d -> Int.(MPI.Cart_shift(comm_sub, d - 1, 1)), M)
-    return Topology{M}(
-        comm_sub, ntuple(i -> t.dims[kept[i]], M), ntuple(i -> t.periods[kept[i]], M),
-        rank, ntuple(i -> t.coords[kept[i]], M), neighbors,
-    )
+    return topology(MPI.Cart_sub(t.comm, collect(keep)); select_device=false)
 end
 
 """
