@@ -131,16 +131,22 @@ face exchange:
 end
 ```
 
-The macro expands this into the following schedule:
+On a GPU backend the macro expands this into the following schedule:
 
 1. Partition the first launch's range into nonoverlapping outer slabs and one
-   inner box.
-2. Launch `update_temperature!` once for every outer slab.
-3. Execute the remaining boundary-condition launches.
-4. Synchronize ParallelStencil so halo packing sees completed outer values.
-5. Start the HaloGrids exchange for `Tf`.
-6. Launch `update_temperature!` over the inner box.
-7. Finish the exchange in a `finally` clause.
+   inner box, and wait for work already queued on the task's stream.
+2. Launch `update_temperature!` for every outer slab on ParallelStencil's
+   high-priority streams, and wait for them.
+3. Launch `update_temperature!` over the inner box on a low-priority stream,
+   without waiting.
+4. On a high-priority stream, execute the remaining boundary-condition
+   launches and a blocking `update_halo!` for `Tf`.
+5. Wait for the inner box and restore the task's stream.
+
+Unlike the split API above, this overlaps **every** exchange dimension with
+the inner box: the exchange itself is the ordinary sequential one, run on
+another stream. With a CPU backend the macro runs the kernel and a blocking
+`update_halo!` instead.
 
 Without `boundary_width=...`, the macro uses the componentwise maximum of its
 fields' `overlaps - halowidths` (the halo width, for default overlaps): the
@@ -157,8 +163,8 @@ Ranges must start at `1`, matching ParallelStencil's partitioning contract.
 
 The first block statement must be the explicitly ranged computation to split.
 All later statements execute only once, before communication, and should be
-restricted to boundary data. They must not read values that are produced only
-by the still-unlaunched inner kernel. Applying physical boundary kernels on
+restricted to boundary data. On a GPU backend they run while the inner box
+computes, so they must not read or write values that the inner kernel writes. Applying physical boundary kernels on
 every rank is valid when halo exchange follows: received neighbor data
 overwrites provisional values at internal interfaces, while nonperiodic domain
 walls retain the imposed values.
@@ -280,3 +286,11 @@ Threaded packing is disabled by default. Opting in uses spawned tasks for large
 slabs when Julia has multiple threads (for example, `julia -t 4 --project=.`).
 The current threshold is 65,536 elements per slab. Tasks allocate, and MPI calls
 still run on the calling thread. Benchmark your workload before enabling this.
+
+## GPU fields
+
+`CuArray` and `ROCArray` fields are packed and unpacked on the device. By
+default the packed buffers are copied through host memory around each MPI call.
+With an MPI library built with CUDA or ROCm support,
+`grid(...; gpu_aware_mpi=true)` hands the device buffers to MPI directly. See
+[GPU arrays and GPU-aware MPI](./gpu.md) for setup and verification.

@@ -9,7 +9,7 @@ import MPI
 function plan(f)
     f == "test_field.jl" && return [0], ``, false
     occursin("threaded", f) && return [1, 2], `-t 4`, false
-    occursin(r"cuda|amdgpu", f) && return [1, 2], ``, true    # one local GPU at most
+    occursin(r"cuda|amdgpu", f) && return [1, 2], ``, true    # ranks share GPUs past the node's count
     occursin(r"cellarrays|hdf5|parallelstencil|pvtk", f) && return [1, 2, 4, 8], ``, true
     return [1, 2, 4, 8], ``, false
 end
