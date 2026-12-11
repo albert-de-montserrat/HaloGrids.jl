@@ -31,6 +31,38 @@ end
     @test t1.comm != t2.comm
 end
 
+@testset "topology from an existing Cartesian communicator (N=$N, periods=$periods)" for N in (2, 3),
+    periods in (ntuple(_ -> false, N), ntuple(_ -> true, N))
+
+    dims = Tuple(MPI.Dims_create(nprocs, zeros(Int, N)))
+    ref_comm = MPI.Cart_create(comm, collect(dims); periodic=collect(periods), reorder=false)
+    t = topology(ref_comm)
+
+    @test t.comm == ref_comm   # shared, not duplicated
+    @test ndims(t) == N
+    @test t.dims == dims
+    @test t.periods == periods
+    @test t.rank == MPI.Comm_rank(ref_comm)
+    @test t.coords == Tuple(Int.(MPI.Cart_coords(ref_comm)))
+    @test t.neighbors == ntuple(d -> Int.(MPI.Cart_shift(ref_comm, d - 1, 1)), N)
+
+    # Same layout through topology(dims): the exchanged arrays must agree bitwise.
+    t_ref = topology(dims; comm=comm, periods=periods, reorder=false)
+    nlocal = ntuple(d -> 4 + d, N)
+    fill_pos() = Float64[rank * 100_000 + LinearIndices(nlocal)[ci] for ci in CartesianIndices(nlocal)]
+    A, B = fill_pos(), fill_pos()
+    update_halo!(grid(t, nlocal), field(A; halowidths=ntuple(_ -> 1, N)))
+    update_halo!(grid(t_ref, nlocal), field(B; halowidths=ntuple(_ -> 1, N)))
+    @test A == B
+    @test nprocs == 1 && !any(periods) || A != fill_pos()   # some halo was written
+end
+
+@testset "topology(comm_cart) rejects unsupported communicators" begin
+    @test_throws "requires a Cartesian communicator" topology(comm)
+    comm1d = MPI.Cart_create(comm, [nprocs]; periodic=[false], reorder=false)
+    @test_throws "only 2D and 3D" topology(comm1d)
+end
+
 @testset "invalid dims rejected" begin
     @test_throws Exception topology((1,); comm=comm)          # 1D unsupported
     @test_throws Exception topology((1, 1, 1, 1); comm=comm)  # 4D unsupported
