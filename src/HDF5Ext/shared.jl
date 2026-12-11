@@ -1,7 +1,8 @@
 # Shared HDF5/MPI extension helpers for HaloGrids.
 #
 # Geometry note: a Field's local array already includes its own halo padding
-# (size(field.data) == grid.nlocal exactly, see grid.jl/coordinates.jl), and
+# (size(field.data) == grid.nlocal for the default overlaps these I/O paths
+# accept, see validation.jl/coordinates.jl), and
 # on a non-periodic domain boundary the outer halowidths-wide strip is *not*
 # halo at all (it's never touched by update_halo!, since there is no
 # neighbor to exchange with) — it is genuine, uniquely-owned domain data.
@@ -65,8 +66,7 @@ function local_interior_range(grid::HaloGrids.Grid, field::HaloGrids.Field, dim:
     lo_neighbor, hi_neighbor = grid.topology.neighbors[dim]
     lo_trim = HaloGrids.has_neighbor(lo_neighbor) ? hw : 0
     hi_trim = HaloGrids.has_neighbor(hi_neighbor) ? hw : 0
-    nlocal_d = grid.nlocal[dim]
-    return (1 + lo_trim):(nlocal_d - hi_trim)
+    return (1 + lo_trim):(size(field.data, dim) - hi_trim)
 end
 
 """

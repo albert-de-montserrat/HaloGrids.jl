@@ -134,15 +134,21 @@ The outer computation must produce every updated value that halo packing
 will send. The inner computation must be independent of the halos being
 received, and must not change values that belong to the communication boundary.
 Choose widths that cover the packed interior strips **under your kernel's
-index mapping**. For the simple shifted owned-region mapping above, widths
-at least `overlaps - halowidths` (the halo width, for default overlaps) cover
-those strips.
+index mapping**. The sent strip occupies array indices up to `overlaps` from
+each edge. For the shifted owned-region mapping above (kernel index `i`
+writes array index `i + halowidths`), widths of at least
+`overlaps - halowidths` (the halo width, for default overlaps) cover those
+strips. A kernel that writes array index `i` directly needs widths of at
+least `overlaps`.
 
 When `boundary_width` is omitted, the macro uses the componentwise maximum
-of the exchanged fields' `overlaps - halowidths`. With default overlaps this
-is the halo width: fields with widths `(1, 2)` and `(2, 1)` infer `(2, 2)`. A
-field with `halowidths=(1, 1)` and `overlaps=(4, 4)` sends cells 3 deep and
-infers `(3, 3)`. An explicit width must contain positive integers
+of the exchanged fields' `overlaps`, because it cannot see the kernel's index
+mapping. This default is safe for any kernel that writes array index `i + s`
+with `0 <= s <= halowidths`. With default overlaps it is `2*halowidths`:
+fields with halo widths `(1, 2)` and `(2, 1)` infer `(4, 4)`. A field with
+`halowidths=(1, 1)` and `overlaps=(4, 4)` infers `(4, 4)`. Pass
+`boundary_width` explicitly for a tighter slab when the kernel is known to
+write `i + halowidths`. An explicit width must contain positive integers
 and match the dimensionality of the launch ranges. The macro checks these
 shape requirements, but it cannot verify kernel dependencies or whether an
 explicit width covers your send strips.
@@ -254,7 +260,7 @@ comparing widths. Warm up kernels and exchanges, compare repeated timings,
 and check the numerical result against a blocking reference. Changing
 `boundary_width` does not change `Field.halowidths`, message sizes, or the
 mathematical pointwise update when the dependency conditions above hold and
-the width is at least the inferred default.
+the width covers the sent strips under the kernel's index mapping.
 
 Compare with the blocking implementation as well. The split adds kernel
 launches and stream synchronizations, and without GPU-aware MPI the exchange

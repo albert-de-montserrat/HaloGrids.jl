@@ -33,7 +33,7 @@ Base.ndims(::Topology{N}) where {N} = N
 
 """
     topology(dims::NTuple{N,Integer}; comm=MPI.COMM_WORLD, periods=ntuple(_->false,N),
-             disp=1, reorder=true, select_device=true) :: Topology{N}
+             reorder=true, select_device=true) :: Topology{N}
 
 Build a Cartesian MPI process `Topology`. `dims` gives the desired number of
 processes along each dimension; an entry of `0` lets MPI choose (via
@@ -55,7 +55,6 @@ selected on a single rank or when the GPU package is not functional.
 function topology(dims::NTuple{N,Integer};
                    comm::MPI.Comm = MPI.COMM_WORLD,
                    periods::NTuple{N,Bool} = ntuple(_ -> false, N),
-                   disp::Integer = 1,
                    reorder::Bool = true,
                    select_device::Bool = true) where {N}
     N in (2, 3) || error("HaloGrids supports only 2D and 3D topologies; got N=$N from dims=$dims.")
@@ -68,13 +67,13 @@ function topology(dims::NTuple{N,Integer};
     comm_cart = MPI.Cart_create(comm, collect(Int, newdims); periodic=collect(periods), reorder=reorder)
     rank = MPI.Comm_rank(comm_cart)
     coords = Tuple(Int.(MPI.Cart_coords(comm_cart)))
-    neighbors = ntuple(d -> Int.(MPI.Cart_shift(comm_cart, d - 1, disp)), N)
+    neighbors = ntuple(d -> Int.(MPI.Cart_shift(comm_cart, d - 1, 1)), N)
 
     return Topology{N}(comm_cart, newdims, periods, rank, coords, neighbors)
 end
 
 """
-    subtopology(t::Topology{N}, keep::NTuple{N,Bool}; disp=1) :: Topology{M}
+    subtopology(t::Topology{N}, keep::NTuple{N,Bool}) :: Topology{M}
 
 Topology of the sub-grids of `t` obtained by keeping only the dimensions with
 `keep[d] == true` (`M = count(keep)`, which must be 2 or 3). Ranks that differ
@@ -84,13 +83,13 @@ own communicator, so `t` can be used to exchange lower-dimensional arrays (e.g. 
 
 Collective over `t.comm`.
 """
-function subtopology(t::Topology{N}, keep::NTuple{N,Bool}; disp::Integer = 1) where {N}
+function subtopology(t::Topology{N}, keep::NTuple{N,Bool}) where {N}
     M = count(keep)
     M in (2, 3) || error("subtopology must keep 2 or 3 dimensions; got keep=$keep.")
     comm_sub = MPI.Cart_sub(t.comm, collect(keep))
     kept = findall(keep)
     rank = MPI.Comm_rank(comm_sub)
-    neighbors = ntuple(d -> Int.(MPI.Cart_shift(comm_sub, d - 1, disp)), M)
+    neighbors = ntuple(d -> Int.(MPI.Cart_shift(comm_sub, d - 1, 1)), M)
     return Topology{M}(
         comm_sub, ntuple(i -> t.dims[kept[i]], M), ntuple(i -> t.periods[kept[i]], M),
         rank, ntuple(i -> t.coords[kept[i]], M), neighbors,

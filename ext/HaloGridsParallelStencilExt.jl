@@ -3,11 +3,13 @@ module HaloGridsParallelStencilExt
 using HaloGrids
 using ParallelStencil
 
-# The sent strip ends `overlaps - halowidths` cells into the kernel's range, so the
-# outer slabs must reach that deep before packing (`halowidths` for default overlaps).
-function boundary_width(args...)
-    fields = map(HaloGrids.as_field, args)
-    return ntuple(d -> maximum(HaloGrids.overlaps(f)[d] - HaloGrids.halowidths(f)[d] for f in fields), ndims(first(fields)))
+# The macro cannot see how the kernel maps its launch index `ix` to an array index
+# `ix + s`. The sent strip occupies array indices up to `overlaps` from each edge, so
+# outer slabs of width `overlaps` keep the inner launch off every sent cell for any
+# `s` in `0:halowidths`; `overlaps - halowidths` would be safe only for `s == halowidths`.
+function boundary_width(grid, args...)
+    fields = map(a -> HaloGrids.as_field(grid, a), args)
+    return ntuple(d -> maximum(HaloGrids.overlaps(f)[d] for f in fields), ndims(first(fields)))
 end
 
 function can_overlap(widths, ranges)
@@ -94,7 +96,7 @@ function hide_halo_communication_expr(caller::Module, args...; split::Bool=split
     launch, boundary_updates = statements[1], statements[2:end]
     launch isa Expr && launch.head == :macrocall && launch.args[1] == Symbol("@parallel") && length(launch.args) == 4 || error("first statement must be `@parallel ranges kernel!(...)`")
     ranges, kernel = launch.args[3:4]
-    width_expr = width === nothing ? :($(GlobalRef(@__MODULE__, :boundary_width))($(fields...))) : width
+    width_expr = width === nothing ? :($(GlobalRef(@__MODULE__, :boundary_width))($grid, $(fields...))) : width
     outer, inner = gensym.((:outer, :inner))
     widths, launch_ranges = gensym.((:widths, :ranges))
     partition_ranges = gensym(:partition_ranges)

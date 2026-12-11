@@ -46,7 +46,7 @@ end
     local_and_global_extents(grid, field) :: (local_range, global_extent)
 
 Unlike `HDF5Ext.local_and_global_ranges`, this does *not* trim halo cells:
-`local_range` is always `1:grid.nlocal[d]` (the field's entire local array,
+`local_range` is always `1:size(field.data, d)` (the field's entire local array,
 halo included), because parallel VTK pieces are required to overlap at
 shared-neighbor boundaries. `global_extent` is the corresponding 1-based
 global point-index range, computed the same way `save_hdf5` computes its
@@ -61,10 +61,10 @@ function local_and_global_extents(grid::HaloGrids.Grid{N}, field::HaloGrids.Fiel
     field.overlaps == 2 .* field.halowidths || throw(PVTKIOError(
         "save_pvtk only supports fields with the default overlaps (2*halowidths); " *
         "got overlaps=$(field.overlaps), halowidths=$(field.halowidths)."))
-    local_range = ntuple(d -> 1:grid.nlocal[d], N)
+    local_range = ntuple(d -> 1:size(field.data, d), N)
     global_extent = ntuple(N) do d
         lo = HaloGrids.iglobal(grid, field, d, 1; wrap_periodic = false)
-        hi = HaloGrids.iglobal(grid, field, d, grid.nlocal[d]; wrap_periodic = false)
+        hi = HaloGrids.iglobal(grid, field, d, size(field.data, d); wrap_periodic = false)
         lo:hi
     end
     return local_range, global_extent
@@ -85,7 +85,7 @@ instead.
 """
 function local_coordinate_range(grid::HaloGrids.Grid{N}, field::HaloGrids.Field{T,N}, dim::Integer, dx::Real) where {T,N}
     x0 = HaloGrids.coord_g(grid, field, dim, 1, dx)
-    return range(x0; step = Float64(dx), length = grid.nlocal[dim])
+    return range(x0; step = Float64(dx), length = size(field.data, dim))
 end
 
 """

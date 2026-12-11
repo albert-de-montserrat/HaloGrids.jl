@@ -152,6 +152,23 @@ end
     @test check_halo_gpu(g, fgpu, 1:2, nlocal)
 end
 
+# Staggered arrays on one grid; the CPU exchange (checked against a global-index
+# oracle in test_overlaps.jl) is the reference.
+@testset "staggered CuArray fields in one call (periods=$periods)" for periods in ((false, false), (true, true))
+    topo = topology((0, 0); comm=comm, periods=periods)
+    g = grid(topo, (8, 8))
+    Vx = filled_array(Float64, rank, (9, 10))
+    P = filled_array(Float64, rank, (8, 8))
+    dVx, dP = CuArray(Vx), CuArray(P)
+
+    update_halo!(g, Vx, P)
+    update_halo!(g, dVx, dP)
+
+    @test overlaps(field(g, dVx)) == (3, 4)
+    @test Array(dVx) == Vx
+    @test Array(dP) == P
+end
+
 @testset "GPU exchange on two concurrently-live Grids doesn't cross-talk" begin
     # The actual point of gpu_cache living on ExchangeCache (per-grid) rather
     # than module-global: interleaved start!/finish! on two independently

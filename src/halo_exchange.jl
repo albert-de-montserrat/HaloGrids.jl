@@ -29,11 +29,14 @@ an inner box. On a GPU backend (CUDA or AMDGPU) it then:
 The macro returns with all of this work complete.
 
 By default the partition width is the componentwise maximum of the exchanged
-fields' `overlaps - halowidths` (their halo widths, for default overlaps): the
-depth of the strip that is sent. Override it with `boundary_width=(bx, by)` or
-`boundary_width=(bx, by, bz)`. A width at least that default moves more work
-before the exchange and leaves less work available for overlap without changing
-the result; a smaller width sends cells before the kernel has updated them. Every width must be
+fields' `overlaps` (`2*halowidths` for default overlaps). That width is safe for
+any kernel whose launch index `ix` writes array index `ix + s` with
+`0 <= s <= halowidths`. When the kernel is known to write `ix + halowidths`,
+pass `boundary_width` explicitly for a tighter slab (`overlaps - halowidths`).
+Override it with `boundary_width=(bx, by)` or `boundary_width=(bx, by, bz)`. A
+wider slab moves more work before the exchange and leaves less work available
+for overlap without changing the result; a slab too narrow for the kernel's
+index mapping sends cells before the kernel has updated them. Every width must be
 positive and match the dimensionality of `ranges`. If any range length is at
 most twice its width, the macro instead launches the full kernel, executes the
 boundary updates, synchronizes, and performs a blocking `update_halo!`.
@@ -605,7 +608,9 @@ end
 # one — see `field`'s docstring in field.jl. `as_field` is the identity on an
 # already-built `Field` (so an explicit per-array width always wins) and
 # wraps a bare array with `field`'s own default width otherwise; no second,
-# competing default lives here.
+# competing default lives here. A bare array with the grid's dimensionality
+# goes through `field(grid, A)`, which infers its overlaps from its size, so
+# staggered arrays need no wrapping.
 #
 # Deliberately a *separate* method family from the `Field...`-only ones
 # above, not a generalization of them: those are measured zero-allocation
@@ -619,11 +624,12 @@ end
 # array in a `Field` on every call is expected to cost a small, one-time-per-
 # call allocation — the same "opt-in convenience has a real cost" trade as
 # `threaded_pack`, not a regression of the default path.
-as_field(f::Field) = f
-as_field(A::AbstractArray) = field(A)
+as_field(grid, f::Field) = f
+as_field(grid::Grid{N}, A::AbstractArray{<:Any,N}) where {N} = field(grid, A)
+as_field(grid, A::AbstractArray) = field(A)
 
-to_fields(::Tuple{}) = ()
-to_fields(args::Tuple) = (as_field(args[1]), to_fields(Base.tail(args))...)
+to_fields(grid, ::Tuple{}) = ()
+to_fields(grid, args::Tuple) = (as_field(grid, args[1]), to_fields(grid, Base.tail(args))...)
 
 """
     halo_exchange_start!(grid::Grid, args::Union{Field,AbstractArray}...; dims=..., region=:full) :: ExchangeHandle
@@ -632,20 +638,22 @@ to_fields(args::Tuple) = (as_field(args[1]), to_fields(Base.tail(args))...)
 Convenience forms of [`halo_exchange_start!`](@ref)/[`update_halo!`](@ref) that
 accept bare arrays as well as `Field`s, in any mix, in the same call: a bare
 `AbstractArray` is wrapped with `field`'s default halowidths (currently `1` in
-every dimension), while a `Field` keeps whatever explicit `halowidths` it was
-built with — so a single call can give different arrays different widths
-without every array needing to be pre-wrapped:
+every dimension) and overlaps inferred from its size by `field(grid, A)`, while
+a `Field` keeps whatever explicit `halowidths` and `overlaps` it was built with —
+so a single call can give different arrays different widths, and mix staggered
+arrays of different sizes, without every array needing to be pre-wrapped:
 
 ```julia
 update_halo!(grid, A, B, field(C; halowidths=(2, 2)))  # A, B default; C custom
+update_halo!(grid, Vx, Vy, P)  # grid.nlocal == size(P); Vx, Vy one line longer
 ```
 """
 function halo_exchange_start!(grid::Grid{N}, args::Union{Field,AbstractArray}...;
         dims::Tuple = ntuple(identity, N), region::Symbol = :full) where {N}
-    return _halo_exchange_start!(grid, to_fields(args), dims, region)
+    return _halo_exchange_start!(grid, to_fields(grid, args), dims, region)
 end
 
 function update_halo!(grid::Grid{N}, args::Union{Field,AbstractArray}...;
         dims::Tuple = ntuple(identity, N), region::Symbol = :full) where {N}
-    return _update_halo!(grid, to_fields(args), dims, region)
+    return _update_halo!(grid, to_fields(grid, args), dims, region)
 end

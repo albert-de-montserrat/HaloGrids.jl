@@ -47,7 +47,11 @@ Field construction requires a bits element type, positive halo widths, and
 stencil; constructor validation alone does not establish that a numerical stencil
 is meaningful.
 
-All fields in an exchange must match `g.nlocal` and the grid dimensionality.
+All fields in an exchange must have the grid's dimensionality and satisfy
+`size(A,d) - overlaps[d] == g.nlocal[d] - 2*halowidths[d]` in every dimension:
+a field with default overlaps has size `g.nlocal`, and a staggered array that is
+`k` lines longer in dimension `d` has `overlaps[d]` larger by `k` (see
+[Staggered fields](./halo-exchange.md#Staggered-fields)).
 Fields may have different element types or halo widths. Use distinct backing
 arrays: duplicate array objects are rejected, but overlapping views are not
 comprehensively checked for aliasing.

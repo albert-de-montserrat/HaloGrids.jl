@@ -5,9 +5,16 @@ Validate a batch of fields against the `Grid` they are about to be exchanged
 on. Raises a plain `error(...)` (no custom exception hierarchy, matching the
 old package's actual hot-path convention) describing the first problem found:
 
-- a field's dimensionality is smaller than the grid's, or its size disagrees
-  with `grid.nlocal` in the grid's own leading dimensions,
+- a field's dimensionality is smaller than the grid's, or, in one of the grid's
+  own leading dimensions `d`, its size violates
+  `size(f.data, d) - f.overlaps[d] == grid.nlocal[d] - 2*f.halowidths[d]`,
 - two fields in the same call alias the same underlying array.
+
+The size rule makes `grid.nlocal` the local size of a field with default
+overlaps (`2*halowidths`); every line beyond it is one more line shared with
+each neighbor. All fields with equal `halowidths` therefore own the same number
+of lines per rank, so staggered arrays (e.g. a velocity component one line
+longer than the pressure) can be exchanged in the same call. See #7.
 
 A field may have *more* dimensions than the grid (e.g. the CellArrays
 extension's batched `B=0` path, `src/CellArraysExt/halo_exchange.jl`, wraps a
@@ -43,12 +50,19 @@ end
     ndims(f) >= N || error(
         "field at position $i has $(ndims(f)) dimensions, but grid has $N; a field may " *
         "have extra trailing dimensions beyond the grid's own, but not fewer.")
-    size(f.data)[1:N] == grid.nlocal || error(
-        "field at position $i has size $(size(f.data)); its first $N dimension(s) must " *
-        "equal grid.nlocal=$(grid.nlocal) (any dimensions beyond the grid's own $N are " *
-        "unconstrained).")
+    expected = ntuple(d -> grid.nlocal[d] - 2 * f.halowidths[d] + f.overlaps[d], Val(N))
+    ntuple(d -> size(f.data, d), Val(N)) == expected || throw_shape_error(grid, f, i, expected)
     check_field_shapes(grid, Base.tail(fields), i + 1)
     return nothing
+end
+
+# Out of line so the error string does not count against inlining the hot path.
+@noinline function throw_shape_error(grid::Grid{N}, f, i, expected) where {N}
+    error("field at position $i has size $(size(f.data)), but with " *
+          "halowidths=$(f.halowidths) and overlaps=$(f.overlaps) on a grid with " *
+          "nlocal=$(grid.nlocal) its first $N dimension(s) must have expected size " *
+          "$expected (size - overlaps == nlocal - 2*halowidths in each dimension; " *
+          "dimensions beyond the grid's own $N are unconstrained).")
 end
 
 @inline check_no_aliases(::Tuple{}, i) = nothing

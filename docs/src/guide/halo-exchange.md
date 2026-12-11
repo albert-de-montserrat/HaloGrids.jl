@@ -26,7 +26,7 @@ By default neighboring ranks share `2*halowidths[d]` lines. Pass `overlaps=`
 to `field` to share more, for staggered or padded arrays:
 
 ```julia
-g = grid(t, (9, 8))
+g = grid(t, (8, 8))
 f = field(zeros(9, 8); halowidths=(1, 1), overlaps=(3, 2))
 update_halo!(g, f)
 ```
@@ -37,6 +37,30 @@ The halo stays `halowidths[d]` wide, but the strip sent to a neighbor is lines
 local size, instead of the lines next to the halo. `overlaps[d]` must satisfy
 `2*halowidths[d] <= overlaps[d] <= size(A,d)`. Coordinate helpers and
 `region=:faces` honor it; `save_hdf5`, `load_hdf5!` and `save_pvtk` reject it.
+
+On a grid, every field must satisfy
+`size(A,d) - overlaps[d] == g.nlocal[d] - 2*halowidths[d]`: `g.nlocal` is the
+size of a field with default overlaps, and each extra line is one more line
+shared with each neighbor.
+
+## Staggered fields
+
+Fields of different local sizes are exchanged in one call when their extra lines
+are shared lines. On a grid built for the cell-centered size, `field(g, A)`
+infers `overlaps = 2 .* halowidths .+ (size(A) .- g.nlocal)`, and bare arrays
+passed to `update_halo!` go through the same inference:
+
+```julia
+g = grid(t, (8, 8))
+Vx, Vy, P = zeros(9, 10), zeros(10, 9), zeros(8, 8)
+overlaps(field(g, Vx))       # (3, 4)
+update_halo!(g, Vx, Vy, P)   # overlaps (3, 4), (4, 3), (2, 2)
+```
+
+All three own `size(A,d) - overlaps[d] == 6` lines per rank in each dimension,
+so they line up physically and the coordinate helpers place them consistently.
+Arrays smaller than `g.nlocal` are rejected, as are explicit `overlaps` that
+disagree with the array size.
 
 ## Face halos for axial stencils
 
@@ -149,12 +173,15 @@ another stream. With a CPU backend the macro runs the kernel and a blocking
 `update_halo!` instead.
 
 Without `boundary_width=...`, the macro uses the componentwise maximum of its
-fields' `overlaps - halowidths` (the halo width, for default overlaps): the
-depth of the strip that is sent. This is the smallest safe width. An explicit
-larger value is a tuning parameter: it increases the work completed before
+fields' `overlaps` (`2*halowidths`, for default overlaps). That width is safe for
+any kernel whose launch index `i` writes array index `i + s` with
+`0 <= s <= halowidths`. A kernel known to write `i + halowidths`, like
+`update_temperature!`, is safe with the tighter `overlaps - halowidths`. The
+width is a tuning parameter: a larger value increases the work completed before
 communication and reduces the inner work available for overlap. It does not
-alter `Field.halowidths`, MPI message sizes, or the computed result. A smaller
-value sends cells before the kernel has updated them.
+alter `Field.halowidths`, MPI message sizes, or the computed result. A value too
+small for the kernel's index mapping sends cells before the kernel has updated
+them.
 For `(16, 2, 2)`, overlap requires at least 33 points in the x range and at
 least 5 in the y/z ranges. If any range length is at most twice its width,
 the macro runs the full kernel, applies the boundary updates, synchronizes,
