@@ -29,6 +29,10 @@ doing so would add real, un-opted-into time and network cost to every job for
 runners that have no GPU to test against anyway. `test/runtests.jl` detects
 this and prints a one-line skip for the GPU test files rather than failing.
 
+Two release workflows also run: TagBot tags and releases each version registered
+in the General registry, and CompatHelper opens daily pull requests for new
+`[compat]` bounds in `Project.toml` and `docs/Project.toml`.
+
 The GPU test files also run `gpu_aware_mpi=true` cases when `MPI.has_cuda()`
 is `true`. The test driver launches ranks with MPI.jl's default `MPICH_jll`,
 which is not CUDA-aware, so it skips those cases. To run them, launch a GPU test
