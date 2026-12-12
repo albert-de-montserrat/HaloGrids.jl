@@ -17,8 +17,8 @@ call — no manual pack loop); the only change is that `dims`/`comm` are read
 directly off the explicit `Topology`/`Grid` argument instead of an implicit
 current-grid lookup.
 """
-function gather!(A::AbstractArray{T,N2}, A_global::Union{AbstractArray{T,N},Nothing},
-                  topology::Topology{ND}; root::Integer = 0) where {T,N,N2,ND}
+function gather!(A::AbstractArray{T,N2}, A_global::Union{AbstractArray{T},Nothing},
+                  topology::Topology{ND}; root::Integer = 0) where {T,N2,ND}
     comm = topology.comm
     isroot = MPI.Comm_rank(comm) == root
     # Validate on every rank before Gatherv!: a rank with a different size(A)

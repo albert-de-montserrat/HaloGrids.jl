@@ -16,9 +16,10 @@ Pattern, as used by HDF5 (`src/HDF5IO.jl`, `ext/HaloGridsHDF5Ext.jl`, `src/HDF5E
    comment saying what the extension does not do.
 4. **`Project.toml`.** Add the package to `[weakdeps]`, `[extensions]`
    (`HaloGridsFooExt = "Foo"`), `[compat]`, `[extras]`, and `[targets] test`.
-5. **Test file.** Add `test/test_foo.jl` and extend the name patterns in
-   `plan` (`test/runtests.jl`) so it is marked as needing weakdeps (GPU files
-   also skip themselves with `functional()`).
+5. **Test file.** Add `test/test_foo.jl` and an `EXTRA_DEPS` entry in
+   `test/runtests.jl` naming the package (GPU files also skip themselves with
+   `functional()`). Add a CPU package to the `weakdeps` job in
+   `.github/workflows/ci.yml`.
 6. **Docs.** Add a guide page, register it in `docs/make.jl`, add API entries
    in `docs/src/api.md`.
 

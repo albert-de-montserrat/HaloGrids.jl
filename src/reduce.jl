@@ -111,6 +111,8 @@ function global_norm(topology::Topology, A, p::Real = 2)
     p == -Inf && return global_min(topology, float(minimum(abs, A)))
     p > 0 || throw(ArgumentError("global_norm needs p > 0 or p = ±Inf; got p=$p."))
     # `float` first: `abs(x)^p` overflows for integer eltypes (Int8[100] gives 16).
-    return global_allreduce(topology, sum(x -> abs(float(x))^p, A), +)^(1 / p)
+    # `abs2` for the default p: a runtime-`p` power is ~50x slower on a dense Array.
+    powers = p == 2 ? sum(x -> abs2(float(x)), A) : sum(x -> abs(float(x))^p, A)
+    return global_allreduce(topology, powers, +)^(1 / p)
 end
 global_norm(grid::Grid, A, p::Real = 2) = global_norm(grid.topology, A, p)
