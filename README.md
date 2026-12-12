@@ -2,27 +2,35 @@
 
 [![CI](https://github.com/albert-de-montserrat/HaloGrids.jl/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/albert-de-montserrat/HaloGrids.jl/actions/workflows/ci.yml)
 [![Documentation](https://img.shields.io/badge/docs-dev-blue.svg)](https://albert-de-montserrat.github.io/HaloGrids.jl/dev/)
-[![Julia compatibility](https://img.shields.io/badge/Julia-1.9%2B-9558B2.svg)](Project.toml)
+[![Julia compatibility](https://img.shields.io/badge/dynamic/toml?url=https%3A%2F%2Fraw.githubusercontent.com%2Falbert-de-montserrat%2FHaloGrids.jl%2Fmaster%2FProject.toml&query=%24.compat.julia&label=Julia&color=9558B2&prefix=%E2%89%A5%20)](Project.toml)
+[![Version](https://img.shields.io/badge/dynamic/toml?url=https%3A%2F%2Fraw.githubusercontent.com%2Falbert-de-montserrat%2FHaloGrids.jl%2Fmaster%2FProject.toml&query=%24.version&label=version&color=orange&prefix=v)](Project.toml)
+[![License: BSD 3-Clause](https://img.shields.io/badge/license-BSD--3--Clause-green.svg)](LICENSE)
 
 HaloGrids.jl exchanges halo cells between Julia arrays distributed over
 Cartesian MPI process layouts in 2D and 3D. Each application explicitly owns
 its topology, grids, and fields, making communication state and array layout
 visible at the call site.
 
+![A 3 by 2 Cartesian topology of six ranks, periodic in x, with arrows showing exchange between neighboring local arrays.](docs/src/assets/topology.png)
+
 - **`Topology`** owns a Cartesian communicator, process coordinates, and neighbors.
+  Build one with `topology(dims)`, or wrap an existing Cartesian communicator
+  with `topology(comm_cart)`.
 - **`Grid`** describes the full local array shape, including halos, and owns reusable communication buffers.
-- **`Field`** wraps an existing array and declares its halo thickness in each dimension.
+- **`Field`** wraps an existing array and declares its halo thickness and overlap in each dimension.
 
 The package provides periodic and nonperiodic boundaries, multi-field exchange,
 global coordinate helpers, gathering, and scalar MPI reductions. Sequential
-dimension exchanges propagate edge and corner values.
+dimension exchanges propagate edge and corner values. Staggered arrays of
+different local sizes share one grid and one call: `update_halo!(g, Vx, Vy, P)`
+infers each array's overlap from its size.
 
 Read the [getting-started guide](docs/src/guide/getting-started.md) or browse
 the [online documentation](https://albert-de-montserrat.github.io/HaloGrids.jl/dev/).
 
 ## Installation
 
-Requires Julia 1.9 or newer. To add the package from GitHub to your active Julia
+Requires Julia 1.10 or newer. To add the package from GitHub to your active Julia
 environment:
 
 ```julia
@@ -88,7 +96,12 @@ All participating ranks must execute matching communication calls in the same or
 `halo_exchange_start!` / `halo_exchange_finish!`, lets independent computation
 run while the final dimension's exchange is pending. Earlier dimensions finish
 inside `start!` so corner data can propagate. Only one exchange may be pending
-per grid; finish it before starting another.
+per grid; finish it exactly once before starting another.
+
+For axial stencils that do not read edge or corner halos, `region=:faces`
+exchanges face halos only. No dimension then depends on another, so every
+requested dimension stays pending between `start!` and `finish!`. See
+[halo exchange](docs/src/guide/halo-exchange.md).
 
 Loading ParallelStencil enables `@hide_halo_communication`, which computes
 outer kernel slabs before exchange and an inner box while communication is
@@ -155,3 +168,7 @@ complete the VitePress HTML build separately. See
 [development instructions](docs/src/contributing.md) for previewing the site,
 optional tests, and GitHub Pages deployment. Benchmark harnesses under
 [benchmarks/](benchmarks/) run separately from the correctness tests.
+
+## License
+
+HaloGrids.jl is released under the [BSD 3-Clause License](LICENSE).

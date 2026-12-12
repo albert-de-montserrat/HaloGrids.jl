@@ -57,6 +57,8 @@ overlaps(field(g, Vx))       # (3, 4)
 update_halo!(g, Vx, Vy, P)   # overlaps (3, 4), (4, 3), (2, 2)
 ```
 
+![Two ranks along one dimension on a grid with local size 8 and halo width 1. P has size 8 and overlap 2. Vx has size 9 and overlap 3. In both cases rank B starts 6 lines after rank A.](../assets/staggered.png)
+
 All three own `size(A,d) - overlaps[d] == 6` lines per rank in each dimension,
 so they line up physically and the coordinate helpers place them consistently.
 Arrays smaller than `g.nlocal` are rejected, as are explicit `overlaps` that
@@ -117,7 +119,7 @@ julia --project=. examples/face_exchange.jl
 
 ## Overlapping independent computation ("hiding" communication)
 
-![Schematic timelines. Blocking: a kernel over the whole array, then update_halo!. Split phase: outer shell compute, start!, then the inner box overlapping the last-dimension communication, then finish!.](../assets/timeline.png)
+![Four schematic timelines. Blocking: a kernel over the whole array, then update_halo!. Full split: outer shell compute, start!, then the inner box overlapping the last-dimension communication, then finish!. Face split: start!, the inner box overlapping every requested dimension, finish!, then the boundary slabs. ParallelStencil macro on a GPU: outer slabs, then boundary updates and a blocking update_halo! on one stream while the inner box runs on another.](../assets/timeline.png)
 
 ```julia
 handle = halo_exchange_start!(g, f)
@@ -267,7 +269,10 @@ buffers, since the last dimension's send/recv buffers stay live in the grid's
 cache until `finish!` unpacks them. Wrap `finish!` in a `try`/`finally` (as
 above) so it still runs if your inserted compute throws — an unfinished
 handle otherwise leaves the grid permanently "pending" and every later
-exchange on it will error. Treat the handle itself as opaque. Different
+exchange on it will error. Treat the handle itself as opaque, and finish it
+exactly once: finishing a handle a second time, or finishing an old handle
+after a newer exchange has started on the same grid, raises an error instead
+of unpacking the wrong buffers. Different
 `Grid`s remain fully independent — see
 [multiple grids](./concepts.md#multiple-grids) for communicator isolation.
 

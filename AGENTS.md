@@ -7,19 +7,28 @@ in this repo) gives design context and may describe features that do not exist y
 
 This file is read by both Claude Code (via `CLAUDE.md`) and Codex. Keep it
 tool-neutral. Directory-specific rules live in `src/AGENTS.md`, `test/AGENTS.md`,
-and `docs/AGENTS.md`. Task playbooks live in `.agents/skills/`.
+and `docs/AGENTS.md`. Task playbooks live in `.agents/skills/`. After editing a
+skill, run `scripts/sync-agent-skills.sh` to mirror it into `.claude/skills/`
+and commit both.
 
 ## Repository map
 
 Core (`src/`, included in this order by `src/HaloGrids.jl`):
 
 - `topology.jl`: `Topology`, `topology`, `subtopology`, `has_neighbor`.
+  `topology(dims)` and `subtopology` create a fresh communicator.
+  `topology(comm_cart)` stores the caller's communicator as is.
 - `field.jl`: `Field` with per-dimension `halowidths` and `overlaps`.
-- `exchange_cache.jl`: byte buffers, MPI requests, `pending` flag, `threaded_pack`.
-- `grid.jl`: `Grid`, local sizes (`nlocal` includes halo), owned cache.
-- `validation.jl`: shape and duplicate-array checks.
+- `exchange_cache.jl`: byte buffers, MPI requests, `pending` flag, `epoch`
+  counter, `threaded_pack`, `gpu_aware_mpi`, and the `gpu_cache` slot.
+- `grid.jl`: `Grid`, local sizes (`nlocal` includes halo), owned cache,
+  `nlocal_from_global`, and `field(grid, A)`, which infers `overlaps` from the
+  array size so staggered arrays need no manual wrapping.
+- `validation.jl`: shape and duplicate-array checks. The shape rule is
+  `size(data, d) - overlaps[d] == nlocal[d] - 2*halowidths[d]`.
 - `backend.jl`: dispatch stubs (`pack_target`, `unpack_source`, `stage_send!`,
-  `stage_recv!`) that extensions override.
+  `stage_recv!`, `mpi_sendbuf`, `mpi_recvbuf`, `prepare_mpi!`, `swap_stream!`)
+  that extensions override, plus the device-selection registry.
 - `halo_exchange.jl`: full exchange, `update_halo!`, split `halo_exchange_start!`/
   `halo_exchange_finish!`, `@hide_halo_communication` (needs ParallelStencil).
 - `face_exchange.jl`: `region=:faces` exchange, separate tag space and buffer slots.
@@ -37,7 +46,10 @@ real code from a same-named `src/*Ext/` directory:
 - `HaloGridsCellArraysExt` + `src/CellArraysExt/`: decomposes a `CellArray` into
   component views and reuses the normal `Field` path.
 - `HaloGridsHDF5Ext` + `src/HDF5Ext/`, `HaloGridsWriteVTKExt` + `src/WriteVTKExt/`.
-- `HaloGridsParallelStencilExt`: `@hide_halo_communication` implementation.
+- `HaloGridsParallelStencilExt`: `@hide_halo_communication` implementation. The
+  exception to the layout above: its code lives in `ext/` directly. It splits
+  the kernel across streams on GPU backends and runs a blocking schedule on CPU
+  backends.
 - Device selection: with CUDA/AMDGPU loaded, the first multi-rank `topology`
   binds each rank to GPU `mod(node-local rank, visible GPUs)`; `select_device=false`
   opts out. Backends register through `DEVICE_BACKENDS` in `src/backend.jl`.
@@ -52,7 +64,8 @@ Other directories:
   Weakdep tests get their packages from the root `[extras]`/`[targets]`
   via `Pkg.test()`.
 - `docs/`: Documenter.jl + DocumenterVitepress site. `examples/`: runnable scripts.
-- `benchmarks/`: comparison harness against ImplicitGlobalGrid.jl. Not
+- `benchmarks/`: comparison harness against ImplicitGlobalGrid.jl, with cluster
+  runs under `benchmarks/cpu/` and `benchmarks/gpu/`. Not
   correctness tests, not run by `test/runtests.jl`. `benchmarks/results*.csv`
   are tracked and overwritten by every `run_comparison*.sh` run.
 
@@ -64,8 +77,15 @@ Other directories:
 - Allow one unfinished exchange per grid. Finish earlier dimensions before packing
   later ones so corner data propagates. Face exchange (`region=:faces`) is the
   exception: it excludes transverse halos and keeps all requested dimensions pending.
+- A handle is valid for one finish. `halo_exchange_finish!` compares the
+  handle's `epoch` with the cache and errors on a second finish or a stale handle.
 - Use separate topologies (separate communicators) for independent concurrent
-  communication. Cache ownership alone does not isolate MPI tags.
+  communication. Cache ownership alone does not isolate MPI tags. A topology
+  built with `topology(comm_cart)` shares that communicator with its other
+  users, so it gives no such isolation.
+- Anything that reads `Field.overlaps` must change together: `sendrange`,
+  `face_range`, `coordinates.jl`, `validation.jl`, `check_widths`, the
+  ParallelStencil extension's `boundary_width`, and the I/O extensions.
 - Keep tuple specialization and the thin keyword/vararg wrapper pattern in
   exchange code. Measure allocations before simplifying a hot path.
 - Packing threads are opt-in (`threaded_pack` at `grid` construction). Never call
@@ -108,9 +128,10 @@ root `[targets]` test deps. GPU files also skip when no functional GPU is presen
 - Report skipped checks and environment limits exactly. Do not claim a GPU, HDF5,
   or AMDGPU path passed if the driver skipped it.
 
-CI (`.github/workflows/ci.yml`) is CPU-only on Julia 1.9 and 1.x. It deletes
-`Manifest.toml`, runs `test/runtests.jl`, runs four `examples/*.jl` scripts, and
-builds docs. Keep code compatible with Julia 1.9 (`Project.toml` compat).
+CI (`.github/workflows/ci.yml`) is CPU-only on Julia 1.10 and 1.x. It deletes
+`Manifest.toml`, runs `test/runtests.jl`, runs four `examples/*.jl` scripts
+(`quickstart`, `hide_communication`, `face_exchange`, `diffusion3D`), and
+builds docs. Keep code compatible with Julia 1.10 (`Project.toml` compat).
 
 Documentation changes:
 
