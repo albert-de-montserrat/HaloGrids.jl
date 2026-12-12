@@ -26,6 +26,12 @@ an inner box. On a GPU backend (CUDA or AMDGPU) it then:
 5. waits for the exchange and the inner box, and restores the task's stream
    (also when a boundary update or the exchange throws).
 
+During steps 4 and 5 the backend's implicit synchronization of the exchanged
+arrays is switched off, because it would make the exchange wait for the inner
+box. It is switched on again afterwards, also for arrays where the caller had
+switched it off. Other kernel arguments keep it, so a boundary update that
+uses one of them waits for the inner box.
+
 The macro returns with all of this work complete.
 
 By default the partition width is the componentwise maximum of the exchanged
@@ -54,11 +60,59 @@ not read values the inner box writes: on a GPU backend they run while the
 inner box computes. They run before packing and are useful for physical
 boundary conditions. Halo exchange then overwrites provisional boundary
 values on internal process interfaces.
+
+# KernelAbstractions
+
+    @hide_halo_communication grid fields... [boundary_width=widths] begin
+        kernel!(args...; ndrange=ranges)
+        boundary_updates...
+    end
+
+With KernelAbstractions loaded, the first statement may instead be one kernel
+call with an `ndrange` keyword: a tuple of index ranges or extents, or a
+`CartesianIndices`. Ranges need not start at `1`. The macro launches the same
+call over the outer slabs and the inner box by replacing `ndrange`, which needs
+KernelAbstractions 0.10 for offset ranges. Widths, the small-range fallback and
+the rules for boundary statements are as above.
+
+The schedule depends on the array type of the fields. For `CuArray` (and
+`ROCArray`) fields the macro:
+
+1. waits for work already queued on the task's stream;
+2. launches the outer slabs on a high-priority stream and waits for them;
+3. launches the inner box on the task's stream, without waiting;
+4. on the high-priority stream, executes the boundary updates and a blocking
+   `update_halo!`;
+5. waits for both streams and restores the task's stream.
+
+During steps 3 to 5 the backend's implicit synchronization of the exchanged
+arrays is switched off, because it would make the exchange wait for the inner
+box. It is switched on again afterwards, also for arrays where the caller had
+switched it off. Other kernel arguments keep it, so a boundary update that
+uses one of them waits for the inner box. For every other array type,
+including `Array` and `CellArray` fields, the macro runs the blocking schedule.
 """
 macro hide_halo_communication(args...)
-    ext = Base.get_extension(HaloGrids, :HaloGridsParallelStencilExt)
-    ext === nothing && error("@hide_halo_communication requires ParallelStencil")
+    # A macro call (`@parallel ...`) as first statement selects ParallelStencil,
+    # anything else (`kernel!(...; ndrange=ranges)`) selects KernelAbstractions.
+    block = args[end]
+    statements = block isa Expr ? filter(x -> !(x isa LineNumberNode), block.args) : []
+    parallelstencil = !isempty(statements) && statements[1] isa Expr && statements[1].head == :macrocall
+    name, package = parallelstencil ? (:HaloGridsParallelStencilExt, "ParallelStencil") :
+                                      (:HaloGridsKernelAbstractionsExt, "KernelAbstractions")
+    ext = Base.get_extension(HaloGrids, name)
+    ext === nothing && error("@hide_halo_communication requires $package")
     return ext.hide_halo_communication_expr(__module__, args...)
+end
+
+# Default partition width of `@hide_halo_communication` (both extensions). The macro
+# cannot see how the kernel maps its launch index `ix` to an array index `ix + s`. The
+# sent strip occupies array indices up to `overlaps` from each edge, so outer slabs of
+# width `overlaps` keep the inner launch off every sent cell for any `s` in
+# `0:halowidths`; `overlaps - halowidths` would be safe only for `s == halowidths`.
+function boundary_width(grid, args...)
+    fields = map(a -> as_field(grid, a), args)
+    return ntuple(d -> maximum(overlaps(f)[d] for f in fields), ndims(first(fields)))
 end
 
 """

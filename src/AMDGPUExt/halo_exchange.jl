@@ -60,3 +60,12 @@ function HaloGrids.swap_stream!(stream::AMDGPU.HIPStream)
     AMDGPU.stream!(stream)
     return previous
 end
+
+# See `priority_stream` and `implicit_sync!` in backend.jl. Mirror of the CUDA methods.
+function HaloGrids.priority_stream(::AnyROCArray)
+    return get!(() -> AMDGPU.HIPStream(:high), task_local_storage(), :HaloGridsPriorityStream)::AMDGPU.HIPStream
+end
+function HaloGrids.implicit_sync!(data::ROCArray, enable::Bool)
+    isdefined(AMDGPU, :enable_synchronization!) && AMDGPU.enable_synchronization!(data, enable)
+    return nothing
+end

@@ -100,3 +100,16 @@ end
 # method for their stream type. The fallback leaves the task's stream unchanged,
 # which keeps the result correct and only loses the priority.
 swap_stream!(stream) = stream
+
+# More seams for `@hide_halo_communication`. The KernelAbstractions schedule has no
+# stream pool of its own: `priority_stream(data)` returns a high-priority stream for the
+# device of `data`, or `nothing` (the fallback) to select the blocking schedule.
+# Both schedules call `implicit_sync!(data, enable)`, which switches the backend's implicit synchronization of an
+# array between streams, which would otherwise make the exchange wait for the inner box.
+priority_stream(data) = nothing
+implicit_sync!(f::Field, enable::Bool) = implicit_sync!(f.data, enable)
+function implicit_sync!(data, enable::Bool)
+    p = parent(data)
+    p === data || implicit_sync!(p, enable)
+    return nothing
+end

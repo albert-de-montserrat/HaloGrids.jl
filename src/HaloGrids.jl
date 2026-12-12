@@ -22,7 +22,7 @@ for the full design rationale and phased build plan this package follows.
 - [`field`](@ref), [`halowidths`](@ref), [`overlaps`](@ref)
 - [`halo_exchange_start!`](@ref), [`halo_exchange_finish!`](@ref), [`update_halo!`](@ref),
   with an [`ExchangeHandle`](@ref) between the two calls
-- [`@hide_halo_communication`](@ref) (optional, requires `using ParallelStencil`)
+- [`@hide_halo_communication`](@ref) (optional, requires `using ParallelStencil` or `using KernelAbstractions`)
 - [`gather!`](@ref)
 - [`global_sum`](@ref)/[`global_max`](@ref)/[`global_min`](@ref)/[`global_norm`](@ref),
   [`global_reduce`](@ref)/[`global_allreduce`](@ref)

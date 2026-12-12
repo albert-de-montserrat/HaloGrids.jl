@@ -50,7 +50,7 @@ ExchangeHandle
 
 See [halo exchange](./guide/halo-exchange.md) for ordering and overlap
 constraints, and [hiding communication and boundary widths](./guide/hide-communication.md)
-for the ParallelStencil schedule, sizing examples, sketches, and safety rules.
+for the ParallelStencil and KernelAbstractions schedules, sizing examples, sketches, and safety rules.
 
 ## Communication buffers
 

@@ -91,3 +91,16 @@ function HaloGrids.swap_stream!(stream::CuStream)
     CUDA.stream!(stream)
     return previous
 end
+
+# See `priority_stream` and `implicit_sync!` in backend.jl.
+# shortcut: one stream per task, created for the task's current device; key it by
+# device when a task exchanges on several GPUs.
+function HaloGrids.priority_stream(::AnyCuArray)
+    return get!(task_local_storage(), :HaloGridsPriorityStream) do
+        CuStream(; flags=CUDA.STREAM_NON_BLOCKING, priority=last(CUDA.priority_range()))
+    end::CuStream
+end
+function HaloGrids.implicit_sync!(data::CuArray, enable::Bool)
+    isdefined(CUDA, :enable_synchronization!) && CUDA.enable_synchronization!(data, enable)
+    return nothing
+end

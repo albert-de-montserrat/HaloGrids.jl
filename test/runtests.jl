@@ -1,6 +1,6 @@
 # Runs every test_*.jl file in its own `mpiexec -n N` subprocess, over the rank
 # counts `plan` picks from the file name. Weakdep files (GPU, CellArrays, HDF5,
-# ParallelStencil, WriteVTK) need the root `[targets]` test deps, which only the
+# KernelAbstractions, ParallelStencil, WriteVTK) need the root `[targets]` test deps, which only the
 # `Pkg.test()` sandbox has; a plain `julia --project=. test/runtests.jl` (CI)
 # skips them. No `import Pkg`: the Pkg.test sandbox does not have it.
 import MPI
@@ -10,7 +10,7 @@ function plan(f)
     f == "test_field.jl" && return [0], ``, false
     occursin("threaded", f) && return [1, 2], `-t 4`, false
     occursin(r"cuda|amdgpu", f) && return [1, 2], ``, true    # ranks share GPUs past the node's count
-    occursin(r"cellarrays|hdf5|parallelstencil|pvtk", f) && return [1, 2, 4, 8], ``, true
+    occursin(r"cellarrays|hdf5|kernelabstractions|parallelstencil|pvtk", f) && return [1, 2, 4, 8], ``, true
     return [1, 2, 4, 8], ``, false
 end
 
