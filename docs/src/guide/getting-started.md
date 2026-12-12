@@ -1,6 +1,6 @@
 # Getting started
 
-Use Julia 1.9 or newer and an instantiated checkout of HaloGrids.jl. MPI.jl is
+Use Julia 1.10 or newer and an instantiated checkout of HaloGrids.jl. MPI.jl is
 the package's required runtime dependency. From the repository root:
 
 ```sh

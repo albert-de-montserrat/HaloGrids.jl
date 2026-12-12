@@ -18,8 +18,9 @@ eight ranks, or run focused files with an appropriate MPI.jl launcher while deve
 ## Continuous integration
 
 GitHub Actions runs on pushes, pull requests, and manual dispatches. The Julia
-jobs test Julia 1.9 and the latest stable 1.x release on Linux, using the full
-MPI and threaded test driver and the quickstart example. Dependencies are resolved
+jobs test Julia 1.10 and the latest stable 1.x release on Linux, using the full
+MPI and threaded test driver and four examples (`quickstart.jl`,
+`hide_communication.jl`, `face_exchange.jl`, `diffusion3D.jl`). Dependencies are resolved
 from `Project.toml` in each job rather than the development manifest. The CPU
 driver is invoked directly; the CUDA/AMDGPU extensions are implemented and
 tested locally (see the package's `REDESIGN_PLAN.md`) but CI does not install

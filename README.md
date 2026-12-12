@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/albert-de-montserrat/HaloGrids.jl/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/albert-de-montserrat/HaloGrids.jl/actions/workflows/ci.yml)
 [![Documentation](https://img.shields.io/badge/docs-dev-blue.svg)](https://albert-de-montserrat.github.io/HaloGrids.jl/dev/)
-[![Julia compatibility](https://img.shields.io/badge/Julia-1.9%2B-9558B2.svg)](Project.toml)
+[![Julia compatibility](https://img.shields.io/badge/Julia-1.10%2B-9558B2.svg)](Project.toml)
 
 HaloGrids.jl exchanges halo cells between Julia arrays distributed over
 Cartesian MPI process layouts in 2D and 3D. Each application explicitly owns
@@ -22,7 +22,7 @@ the [online documentation](https://albert-de-montserrat.github.io/HaloGrids.jl/d
 
 ## Installation
 
-Requires Julia 1.9 or newer. To add the package from GitHub to your active Julia
+Requires Julia 1.10 or newer. To add the package from GitHub to your active Julia
 environment:
 
 ```julia

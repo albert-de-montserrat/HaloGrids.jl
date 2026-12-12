@@ -17,8 +17,12 @@ for the full design rationale and phased build plan this package follows.
 - [`Field`](@ref): a local array paired with its own per-dimension halo width.
 
 # Functions
-- [`topology`](@ref), [`grid`](@ref), [`field`](@ref)
-- [`halo_exchange_start!`](@ref), [`halo_exchange_finish!`](@ref), [`update_halo!`](@ref)
+- [`topology`](@ref), [`subtopology`](@ref), [`has_neighbor`](@ref)
+- [`grid`](@ref), [`nlocal_from_global`](@ref)
+- [`field`](@ref), [`halowidths`](@ref), [`overlaps`](@ref)
+- [`halo_exchange_start!`](@ref), [`halo_exchange_finish!`](@ref), [`update_halo!`](@ref),
+  with an [`ExchangeHandle`](@ref) between the two calls
+- [`@hide_halo_communication`](@ref) (optional, requires `using ParallelStencil`)
 - [`gather!`](@ref)
 - [`global_sum`](@ref)/[`global_max`](@ref)/[`global_min`](@ref)/[`global_norm`](@ref),
   [`global_reduce`](@ref)/[`global_allreduce`](@ref)
