@@ -5,9 +5,10 @@ Also follow the root `AGENTS.md`. Use the `run-tests` skill to choose a command.
 - Name files `test_*.jl`. The driver runs every such file automatically.
   `plan` in `runtests.jl` picks rank counts and flags from the file name;
   extend it for a new special case.
-- A test needing CUDA, AMDGPU, CellArrays, HDF5, KernelAbstractions, ParallelStencil, WriteVTK, or
-  ReadVTK runs under `Pkg.test()`. Name it so `plan` marks it as needing
-  weakdeps, and add the package to root `[extras]`/`[targets]`.
+- A test needing a package outside the root `[deps]` runs under `Pkg.test()`. Name
+  it to match an `EXTRA_DEPS` entry in `runtests.jl`, and add the package to root
+  `[compat]`/`[extras]`/`[targets]`. If it runs without a GPU, also add it to the
+  `weakdeps` job in `.github/workflows/ci.yml`.
   Never add those packages to the root `[deps]`.
 - GPU tests must skip with `functional()` when no GPU exists. They must not fail.
 - Tests run under many rank counts (1, 2, 4, 8). Write them to pass for all of

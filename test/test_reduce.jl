@@ -118,6 +118,10 @@ end
     @test global_norm(t, Int8[100, 0]) ≈ 100 * sqrt(nprocs)    # no Int8 overflow
     @test global_norm(t, Int32[50_000]) ≈ 50_000 * sqrt(nprocs)
     @test global_norm(t, [-3.0, Float64(rank + 1)], -Inf) == 1.0
+    @test global_norm(t, [3.0 + 4.0im]) ≈ 5 * sqrt(nprocs)
+    B = reshape(collect(1.0:20.0), 4, 5)
+    @test global_norm(t, view(B, 2:3, 2:4)) ≈ sqrt(nprocs * sum(abs2, B[2:3, 2:4]))
+    @test global_norm(t, B, 3) ≈ (nprocs * sum(x -> x^3, B))^(1 / 3)
     @test_throws ArgumentError global_norm(t, [1.0], 0)
     @test_throws ArgumentError global_norm(t, [1.0], -1)
 end

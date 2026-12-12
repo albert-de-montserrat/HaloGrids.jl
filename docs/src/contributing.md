@@ -29,6 +29,11 @@ doing so would add real, un-opted-into time and network cost to every job for
 runners that have no GPU to test against anyway. `test/runtests.jl` detects
 this and prints a one-line skip for the GPU test files rather than failing.
 
+A separate job installs the CPU-only optional packages (CellArrays, HDF5,
+KernelAbstractions, ParallelStencil, WriteVTK) and Aqua, then runs
+`test/runtests.jl --weakdeps-only`. That mode fails when one of those packages is
+missing instead of skipping its tests.
+
 Two release workflows also run: TagBot tags and releases each version registered
 in the General registry, and CompatHelper opens daily pull requests for new
 `[compat]` bounds in `Project.toml` and `docs/Project.toml`.

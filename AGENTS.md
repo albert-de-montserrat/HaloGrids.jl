@@ -122,8 +122,8 @@ julia --project=. --startup-file=no -e 'using MPI; MPI.mpiexec() do exe; run(`$e
 ```
 
 The driver runs CPU files at 1, 2, 4, 8 ranks. Threaded files run at 1 and 2 ranks
-with `-t 4`. Files that need weakdeps (GPU, CellArrays, HDF5, KernelAbstractions, ParallelStencil,
-WriteVTK) are skipped with a printed message under `julia --project=. test/runtests.jl`.
+with `-t 4`. Files that need weakdeps or Aqua (`EXTRA_DEPS` in `test/runtests.jl`)
+are skipped with a printed message under `julia --project=. test/runtests.jl`.
 Run `julia --project=. -e 'using Pkg; Pkg.test()'` to include them; it installs the
 root `[targets]` test deps. GPU files also skip when no functional GPU is present.
 
@@ -137,7 +137,9 @@ root `[targets]` test deps. GPU files also skip when no functional GPU is presen
 CI (`.github/workflows/ci.yml`) is CPU-only on Julia 1.10 and 1.x. It deletes
 `Manifest.toml`, runs `test/runtests.jl`, runs four `examples/*.jl` scripts
 (`quickstart`, `hide_communication`, `face_exchange`, `diffusion3D`), and
-builds docs. Keep code compatible with Julia 1.10 (`Project.toml` compat).
+builds docs. A separate job on Julia 1.x installs the CPU weakdeps and Aqua and runs
+`test/runtests.jl --weakdeps-only`; add a new CPU weakdep to its package list.
+Keep code compatible with Julia 1.10 (`Project.toml` compat).
 
 Documentation changes:
 

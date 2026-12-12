@@ -48,6 +48,29 @@ jobs:
       - name: Run diffusion3D documentation example
         run: julia --project=. --startup-file=no examples/diffusion3D.jl
 
+  weakdeps:
+    name: CPU extensions / Linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      JULIA_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMPI_MCA_rmaps_base_oversubscribe: '1'
+    steps:
+      - uses: actions/checkout@v6
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: '1'
+      - name: Install the CPU-only test packages
+        # A separate environment: Pkg.test would also install CUDA and AMDGPU.
+        run: >-
+          julia --project="$RUNNER_TEMP/weakdeps" --startup-file=no -e
+          'using Pkg; Pkg.develop(path=pwd());
+          Pkg.add(["Aqua", "CellArrays", "HDF5", "KernelAbstractions", "MPI",
+          "ParallelStencil", "ReadVTK", "StaticArrays", "WriteVTK"])'
+      - name: Run extension and Aqua tests
+        run: julia --project="$RUNNER_TEMP/weakdeps" --startup-file=no test/runtests.jl --weakdeps-only
+
   docs:
     name: Documentation
     runs-on: ubuntu-latest
