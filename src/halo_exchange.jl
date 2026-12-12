@@ -2,7 +2,7 @@ export halo_exchange_start!, halo_exchange_finish!, update_halo!, ExchangeHandle
     @hide_halo_communication
 
 """
-    @hide_halo_communication grid fields... [boundary_width=widths] [overlap=bool] begin
+    @hide_halo_communication grid fields... [boundary_width=widths] begin
         @parallel ranges kernel!(...)
         boundary_updates...
     end
@@ -13,41 +13,52 @@ active.
 
 The first nonempty statement must be exactly one explicitly ranged
 `@parallel` call. The macro partitions `ranges` into disjoint outer slabs and
-an inner box, launches the kernel over every outer slab, executes the remaining
-statements as boundary updates, synchronizes ParallelStencil, starts halo
-exchange for `fields`, launches the same kernel over the inner box, and finally
-finishes the exchange. `halo_exchange_finish!` runs from a `finally` clause if
-the inner launch throws.
+an inner box. On a GPU backend (CUDA or AMDGPU) it then:
+
+1. waits for work already queued on the task's stream;
+2. launches the kernel over the outer slabs on ParallelStencil's high-priority
+   streams and waits for them;
+3. launches the kernel over the inner box on a low-priority stream, without
+   waiting;
+4. on a high-priority stream, executes the remaining statements as boundary
+   updates and a blocking `update_halo!` for `fields`, so every exchange
+   dimension, in order, runs while the inner box computes;
+5. waits for the exchange and the inner box, and restores the task's stream
+   (also when a boundary update or the exchange throws).
+
+The macro returns with all of this work complete.
 
 By default the partition width is the componentwise maximum of the exchanged
-fields' halo widths. Override it with `boundary_width=(bx, by)` or
-`boundary_width=(bx, by, bz)`. A larger width moves more work before the
-exchange and leaves less work available for overlap; it is a performance-tuning
-parameter and does not change the numerical result. Every width must be
+fields' `overlaps` (`2*halowidths` for default overlaps). That width is safe for
+any kernel whose launch index `ix` writes array index `ix + s` with
+`0 <= s <= halowidths`. When the kernel is known to write `ix + halowidths`,
+pass `boundary_width` explicitly for a tighter slab (`overlaps - halowidths`).
+Override it with `boundary_width=(bx, by)` or `boundary_width=(bx, by, bz)`. A
+wider slab moves more work before the exchange and leaves less work available
+for overlap without changing the result; a slab too narrow for the kernel's
+index mapping sends cells before the kernel has updated them. Every width must be
 positive and match the dimensionality of `ranges`. If any range length is at
 most twice its width, the macro instead launches the full kernel, executes the
 boundary updates, synchronizes, and performs a blocking `update_halo!`.
-
-The split is on by default only when a field is a GPU array. For host arrays
-the macro takes the same blocking path: ParallelStencil's own CPU
-`@hide_communication` does not split either, and splitting a CPU kernel costs
-extra launches and cache locality (about 25 % per step at `32³` per rank).
-Pass `overlap=true` to force the split on host arrays or `overlap=false` to
-disable it.
 ParallelStencil's automatic partitioner also
 requires every range to start at `1`.
 
+The macro takes the same blocking schedule whenever the calling module
+initialized ParallelStencil with a CPU backend (`Threads` or `Polyester`), as
+ParallelStencil's own `@hide_communication` does. CPU kernel launches are
+synchronous, so a split would only add thin-slab launches. Widths and ranges
+are still validated.
+
 The boundary statements must update only data outside the inner box and must
-not depend on unfinished inner values. They run before packing and are useful
-for physical boundary conditions. Halo exchange then overwrites provisional
-boundary values on internal process interfaces. As with
-`halo_exchange_start!`, only the final Cartesian dimension remains pending and
-can overlap the inner launch; earlier dimensions finish synchronously.
+not read values the inner box writes: on a GPU backend they run while the
+inner box computes. They run before packing and are useful for physical
+boundary conditions. Halo exchange then overwrites provisional boundary
+values on internal process interfaces.
 """
 macro hide_halo_communication(args...)
-    ext = Base.get_extension(HaloArrays, :HaloArraysParallelStencilExt)
+    ext = Base.get_extension(HaloGrids, :HaloGridsParallelStencilExt)
     ext === nothing && error("@hide_halo_communication requires ParallelStencil")
-    return ext.hide_halo_communication_expr(args...)
+    return ext.hide_halo_communication_expr(__module__, args...)
 end
 
 """
@@ -70,10 +81,11 @@ struct ExchangeHandle{N,F<:Tuple,D<:Tuple}
     dim::Int          # final full-exchange dimension; faces use dims instead
     self_periodic::Bool
     dims::D          # empty for full exchange; pending dimensions for faces
+    epoch::Int       # grid.excache.epoch at start; finish! rejects a stale handle
 end
 
 ExchangeHandle{N,F}(grid, fields, dim, self_periodic) where {N,F} =
-    ExchangeHandle{N,F,Tuple{}}(grid, fields, dim, self_periodic, ())
+    ExchangeHandle{N,F,Tuple{}}(grid, fields, dim, self_periodic, (), grid.excache.epoch)
 
 # Number of elements in the halo slab of field `f` in dimension `dim` (all other
 # dimensions at full size).
@@ -108,6 +120,39 @@ end
 
 pack!(buf::AbstractVector, A::AbstractArray, ranges::Tuple) = copyto!(buf, view(A, ranges...))
 unpack!(A::AbstractArray, buf::AbstractVector, ranges::Tuple) = copyto!(view(A, ranges...), buf)
+
+# Dense CPU arrays: copy the slab one dim-1 column at a time through raw
+# pointers. The generic `copyto!` above indexes the reinterpreted byte buffer
+# element by element, measured ~9x slower for a contiguous 256x256 Float64 slab.
+pack!(buf::StridedVector{T}, A::Array{T}, ranges::Tuple) where {T} = copy_columns!(buf, A, ranges, true)
+unpack!(A::Array{T}, buf::StridedVector{T}, ranges::Tuple) where {T} = copy_columns!(buf, A, ranges, false)
+
+function copy_columns!(buf::StridedVector{T}, A::Array{T}, ranges::Tuple, topack::Bool) where {T}
+    n = length(ranges[1])
+    i1 = first(ranges[1])
+    cols = CartesianIndices(Base.tail(ranges))
+    length(buf) == n * length(cols) || throw(DimensionMismatch(
+        "buffer length $(length(buf)) does not match slab length $(n * length(cols))."))
+    GC.@preserve buf A begin
+        pb = pointer(buf)
+        li = LinearIndices(A)
+        o = 0
+        @inbounds for I in cols
+            pa = pointer(A, li[i1, Tuple(I)...])
+            if topack
+                @inbounds for k in 1:n
+                    unsafe_store!(pb, unsafe_load(pa, k), o + k)
+                end
+            else
+                @inbounds for k in 1:n
+                    unsafe_store!(pa, unsafe_load(pb, o + k), k)
+                end
+            end
+            o += n
+        end
+    end
+    return nothing
+end
 
 # Below THREADED_PACK_MIN_LEN, `Threads.@spawn` overhead (scheduling latency,
 # plus a real ~500-670B/task allocation measured regardless of chunk size —
@@ -245,9 +290,9 @@ end
     f = fields[1]
     len = halo_length(f, dim)
     # My low halo (slot 1) is filled by my lo-neighbor's *high*-direction send.
-    has_neighbor(lo) && (cache.reqs[i, 1, 1] = MPI.Irecv!(mpi_recvbuf(cache, i, 1, eltype(f), len, f.data), comm; source=lo, tag=EXCHANGE_TAG_HI))
+    has_neighbor(lo) && MPI.Irecv!(mpi_recvbuf(cache, i, 1, eltype(f), len, f.data), comm, cache.reqs[i, 1, 1]; source=lo, tag=EXCHANGE_TAG_HI)
     # My high halo (slot 2) is filled by my hi-neighbor's *low*-direction send.
-    has_neighbor(hi) && (cache.reqs[i, 2, 1] = MPI.Irecv!(mpi_recvbuf(cache, i, 2, eltype(f), len, f.data), comm; source=hi, tag=EXCHANGE_TAG_LO))
+    has_neighbor(hi) && MPI.Irecv!(mpi_recvbuf(cache, i, 2, eltype(f), len, f.data), comm, cache.reqs[i, 2, 1]; source=hi, tag=EXCHANGE_TAG_LO)
     post_irecv!(cache, Base.tail(fields), dim, lo, hi, comm, i + 1)
     return nothing
 end
@@ -256,17 +301,18 @@ end
 @inline function post_isend!(cache, fields::Tuple, dim, lo, hi, comm, i)
     f = fields[1]
     len = halo_length(f, dim)
-    # stage_send! performs any backend-required transfer before MPI reads the
-    # packed data. mpi_sendbuf selects the host or device transport buffer.
+    # stage_send! is a no-op for CPU fields (pack_target already wrote to the
+    # MPI buffer) and for GPU-aware MPI, and a device->host copy otherwise —
+    # see backend.jl.
     # Slot 1 = my own low-side strip, heading to my lo-neighbor: a low-direction send.
     if has_neighbor(lo)
         stage_send!(cache, i, 1, eltype(f), len, f.data)
-        cache.reqs[i, 1, 2] = MPI.Isend(mpi_sendbuf(cache, i, 1, eltype(f), len, f.data), comm; dest=lo, tag=EXCHANGE_TAG_LO)
+        MPI.Isend(mpi_sendbuf(cache, i, 1, eltype(f), len, f.data), comm, cache.reqs[i, 1, 2]; dest=lo, tag=EXCHANGE_TAG_LO)
     end
     # Slot 2 = my own high-side strip, heading to my hi-neighbor: a high-direction send.
     if has_neighbor(hi)
         stage_send!(cache, i, 2, eltype(f), len, f.data)
-        cache.reqs[i, 2, 2] = MPI.Isend(mpi_sendbuf(cache, i, 2, eltype(f), len, f.data), comm; dest=hi, tag=EXCHANGE_TAG_HI)
+        MPI.Isend(mpi_sendbuf(cache, i, 2, eltype(f), len, f.data), comm, cache.reqs[i, 2, 2]; dest=hi, tag=EXCHANGE_TAG_HI)
     end
     post_isend!(cache, Base.tail(fields), dim, lo, hi, comm, i + 1)
     return nothing
@@ -295,23 +341,21 @@ function exchange_dim!(g::Grid{N}, fields::Tuple, dim::Integer; overlap::Bool) w
 
     if self_periodic
         copy_self_periodic!(cache, fields, dim, 1)
-        if overlap
-            return ExchangeHandle{N,typeof(fields)}(g, fields, dim, true)
-        else
-            unpack_dim!(g, fields, dim)
-            return ExchangeHandle{N,typeof(fields)}(g, fields, 0, false)
-        end
+        handle = ExchangeHandle{N,typeof(fields)}(g, fields, dim, true)
+        overlap || unpack_dim!(g, fields, dim)
     else
+        prepare_mpi_fields!(cache, fields)
         post_irecv!(cache, fields, dim, lo, hi, g.topology.comm, 1)
         post_isend!(cache, fields, dim, lo, hi, g.topology.comm, 1)
-        if overlap
-            return ExchangeHandle{N,typeof(fields)}(g, fields, dim, false)
-        else
+        handle = ExchangeHandle{N,typeof(fields)}(g, fields, dim, false)
+        if !overlap
             wait_recvs_and_unpack!(g, fields, dim)
             wait_sends!(g, fields, dim)
-            return ExchangeHandle{N,typeof(fields)}(g, fields, 0, false)
         end
     end
+    # Always a handle (only the last dimension's is used): a `Nothing` branch
+    # makes the return type a Union and boxes the handle (measured 256 B/call).
+    return handle
 end
 
 @inline unpack_dim_r!(cache, ::Tuple{}, dim, i) = nothing
@@ -329,8 +373,8 @@ unpack_dim!(g::Grid, fields::Tuple, dim::Integer) = (unpack_dim_r!(g.excache, fi
 @inline function wait_recvs_and_unpack_r!(cache, fields::Tuple, dim, lo, hi, i)
     f = fields[1]
     len = halo_length(f, dim)
-    # stage_recv! makes received data visible to the backend's unpack source;
-    # it copies from host only when MPI received into the host buffer.
+    # stage_recv! is a no-op for CPU fields (unpack_source is the MPI buffer)
+    # and for GPU-aware MPI, and a host->device copy otherwise — see backend.jl.
     if has_neighbor(lo)
         MPI.Wait(cache.reqs[i, 1, 1])
         stage_recv!(cache, i, 1, eltype(f), len, f.data)
@@ -394,11 +438,52 @@ end
     (1 <= d <= N) && dims_in_range(Val(N), Base.tail(dims))
 end
 
+# Runs before `pending` is set, so a bad `dims` (e.g. `(1.0,)`) cannot lock the grid.
 check_dims(::Val{N}, ::Tuple{}) where {N} = error("dims must contain at least one dimension.")
 @inline function check_dims(::Val{N}, dims::Tuple) where {N}
+    dims isa Tuple{Vararg{Integer}} || error("dims must contain integer indices; got dims=$dims.")
     dims_in_range(Val(N), dims) || error("dims must be within 1:$N; got dims=$dims.")
     return nothing
 end
+
+# The sent strips `ol-hw+1:ol` and `n-ol+1:n-ol+hw` hold owned cells only if
+# `overlaps[d] + halowidths[d] <= size(data,d)`; otherwise a rank sends halo
+# cells it has not received yet. Skipped only where no rank communicates
+# (one rank, non-periodic); that test is rank-independent, so every rank errors
+# alike instead of some hanging.
+@inline check_widths(topo, ::Tuple{}, dims) = nothing
+@inline function check_widths(topo, fields::Tuple, dims)
+    check_widths_in_dims(topo, fields[1], dims)
+    check_widths(topo, Base.tail(fields), dims)
+    return nothing
+end
+@inline check_widths_in_dims(topo, f, ::Tuple{}) = nothing
+@inline function check_widths_in_dims(topo, f, dims::Tuple)
+    d = dims[1]
+    topo.dims[d] == 1 && !topo.periods[d] ||
+        f.overlaps[d] + f.halowidths[d] <= size(f.data, d) ||
+        throw_width_error(f.overlaps[d], f.halowidths[d], size(f.data, d), d)
+    check_widths_in_dims(topo, f, Base.tail(dims))
+    return nothing
+end
+# Out of line so the error string does not count against inlining the hot path.
+@noinline throw_width_error(ol, hw, n, d) = error(
+    "exchange in dimension $d needs overlaps[$d] + halowidths[$d] = $(ol + hw) <= size(data,$d) = $n; " *
+    "otherwise the sent strip contains halo cells.")
+
+@inline function begin_exchange!(cache::ExchangeCache)
+    cache.pending = true
+    return cache.epoch += 1
+end
+
+@inline function check_handle(handle::ExchangeHandle)
+    cache = handle.grid.excache
+    cache.pending && handle.epoch == cache.epoch || throw_stale_handle()
+    return nothing
+end
+@noinline throw_stale_handle() = error(
+    "this exchange handle was already finished, or a newer exchange was started on its grid; " *
+    "call halo_exchange_finish! exactly once per halo_exchange_start!.")
 
 """
     halo_exchange_start!(grid::Grid, fields::Field...; dims::Tuple=ntuple(identity, ndims(grid)), region::Symbol=:full) :: ExchangeHandle
@@ -417,12 +502,16 @@ until finish; edges and corners stay unchanged. Use this for axial stencils
 that do not read diagonal halos. Extra trailing field dimensions (such as
 batched components) retain their full extent. Repeated dimensions are rejected
 in face mode. Peers must use the same region, dimensions, and field order.
-Each requested dimension must have at least its halo width of owned cells
-(`3*halowidths[d] <= size(data,d)`).
 Keep input fields unchanged while computing into separate output storage.
 
-Call [`halo_exchange_finish!`](@ref) on the returned handle to complete it.
-[`update_halo!`](@ref) is a convenience wrapper that does both.
+In both modes, every requested dimension `d` of every field must satisfy
+`overlaps[d] + halowidths[d] <= size(data,d)`, so the sent strip holds only
+owned cells (`3*halowidths[d]` with default overlaps). Dimensions with a single
+rank and no periodicity are exempt, since nothing is sent there.
+
+Call [`halo_exchange_finish!`](@ref) exactly once on the returned handle to
+complete it; finishing a handle twice, or a stale handle after a newer start,
+raises an error. [`update_halo!`](@ref) is a convenience wrapper that does both.
 """
 function halo_exchange_start!(grid::Grid{N}, fields::Field...;
         dims::Tuple = ntuple(identity, N), region::Symbol = :full) where {N}
@@ -456,13 +545,10 @@ function _halo_exchange_start!(grid::Grid{N}, fields::Tuple, dims::Tuple) where 
         "(at most one in-flight exchange per Grid is supported; use separate Grids for concurrent exchanges).")
     check_fields(grid, fields)
     check_dims(Val(N), dims)
+    check_widths(grid.topology, fields, dims)
 
-    grid.excache.pending = true
-    handle = exchange_dims!(grid, fields, dims)
-    if handle.dim == 0
-        grid.excache.pending = false
-    end
-    return handle
+    begin_exchange!(grid.excache)
+    return exchange_dims!(grid, fields, dims)
 end
 
 """
@@ -473,15 +559,14 @@ outstanding communication and unpacks it into the fields' arrays. Full exchange
 finishes the last dimension; face exchange finishes all requested dimensions.
 """
 function halo_exchange_finish!(handle::ExchangeHandle{N,F,Tuple{}}) where {N,F}
-    if handle.dim != 0
-        if handle.self_periodic
-            unpack_dim!(handle.grid, handle.fields, handle.dim)
-        else
-            wait_recvs_and_unpack!(handle.grid, handle.fields, handle.dim)
-            wait_sends!(handle.grid, handle.fields, handle.dim)
-        end
-        handle.grid.excache.pending = false
+    check_handle(handle)
+    if handle.self_periodic
+        unpack_dim!(handle.grid, handle.fields, handle.dim)
+    else
+        wait_recvs_and_unpack!(handle.grid, handle.fields, handle.dim)
+        wait_sends!(handle.grid, handle.fields, handle.dim)
     end
+    handle.grid.excache.pending = false
     return nothing
 end
 
@@ -523,7 +608,9 @@ end
 # one — see `field`'s docstring in field.jl. `as_field` is the identity on an
 # already-built `Field` (so an explicit per-array width always wins) and
 # wraps a bare array with `field`'s own default width otherwise; no second,
-# competing default lives here.
+# competing default lives here. A bare array with the grid's dimensionality
+# goes through `field(grid, A)`, which infers its overlaps from its size, so
+# staggered arrays need no wrapping.
 #
 # Deliberately a *separate* method family from the `Field...`-only ones
 # above, not a generalization of them: those are measured zero-allocation
@@ -537,11 +624,12 @@ end
 # array in a `Field` on every call is expected to cost a small, one-time-per-
 # call allocation — the same "opt-in convenience has a real cost" trade as
 # `threaded_pack`, not a regression of the default path.
-as_field(f::Field) = f
-as_field(A::AbstractArray) = field(A)
+as_field(grid, f::Field) = f
+as_field(grid::Grid{N}, A::AbstractArray{<:Any,N}) where {N} = field(grid, A)
+as_field(grid, A::AbstractArray) = field(A)
 
-to_fields(::Tuple{}) = ()
-to_fields(args::Tuple) = (as_field(args[1]), to_fields(Base.tail(args))...)
+to_fields(grid, ::Tuple{}) = ()
+to_fields(grid, args::Tuple) = (as_field(grid, args[1]), to_fields(grid, Base.tail(args))...)
 
 """
     halo_exchange_start!(grid::Grid, args::Union{Field,AbstractArray}...; dims=..., region=:full) :: ExchangeHandle
@@ -550,20 +638,22 @@ to_fields(args::Tuple) = (as_field(args[1]), to_fields(Base.tail(args))...)
 Convenience forms of [`halo_exchange_start!`](@ref)/[`update_halo!`](@ref) that
 accept bare arrays as well as `Field`s, in any mix, in the same call: a bare
 `AbstractArray` is wrapped with `field`'s default halowidths (currently `1` in
-every dimension), while a `Field` keeps whatever explicit `halowidths` it was
-built with — so a single call can give different arrays different widths
-without every array needing to be pre-wrapped:
+every dimension) and overlaps inferred from its size by `field(grid, A)`, while
+a `Field` keeps whatever explicit `halowidths` and `overlaps` it was built with —
+so a single call can give different arrays different widths, and mix staggered
+arrays of different sizes, without every array needing to be pre-wrapped:
 
 ```julia
 update_halo!(grid, A, B, field(C; halowidths=(2, 2)))  # A, B default; C custom
+update_halo!(grid, Vx, Vy, P)  # grid.nlocal == size(P); Vx, Vy one line longer
 ```
 """
 function halo_exchange_start!(grid::Grid{N}, args::Union{Field,AbstractArray}...;
         dims::Tuple = ntuple(identity, N), region::Symbol = :full) where {N}
-    return _halo_exchange_start!(grid, to_fields(args), dims, region)
+    return _halo_exchange_start!(grid, to_fields(grid, args), dims, region)
 end
 
 function update_halo!(grid::Grid{N}, args::Union{Field,AbstractArray}...;
         dims::Tuple = ntuple(identity, N), region::Symbol = :full) where {N}
-    return _update_halo!(grid, to_fields(args), dims, region)
+    return _update_halo!(grid, to_fields(grid, args), dims, region)
 end

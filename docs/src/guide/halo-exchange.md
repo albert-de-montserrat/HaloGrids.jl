@@ -2,17 +2,6 @@
 
 ## Blocking updates
 
-### CUDA-aware MPI
-
-For CUDA fields, HaloArrays passes packed device buffers directly to MPI when
-`MPI.has_cuda()` reports CUDA-buffer support. MPI.jl detects CUDA support for
-some MPI implementations; for others, `JULIA_MPI_HAS_CUDA=true` can declare
-that the configured MPI runtime accepts CUDA buffers. Set that override only
-when the system MPI library and its GPU transport are configured for CUDA.
-When CUDA-aware MPI is unavailable, HaloArrays stages packed buffers through
-host memory. The application remains responsible for selecting the GPU
-assigned to each rank. ROCm-aware MPI is not implemented.
-
 ```julia
 update_halo!(g, f)
 update_halo!(g, temperature, pressure)
@@ -37,7 +26,7 @@ By default neighboring ranks share `2*halowidths[d]` lines. Pass `overlaps=`
 to `field` to share more, for staggered or padded arrays:
 
 ```julia
-g = grid(t, (9, 8))
+g = grid(t, (8, 8))
 f = field(zeros(9, 8); halowidths=(1, 1), overlaps=(3, 2))
 update_halo!(g, f)
 ```
@@ -48,6 +37,32 @@ The halo stays `halowidths[d]` wide, but the strip sent to a neighbor is lines
 local size, instead of the lines next to the halo. `overlaps[d]` must satisfy
 `2*halowidths[d] <= overlaps[d] <= size(A,d)`. Coordinate helpers and
 `region=:faces` honor it; `save_hdf5`, `load_hdf5!` and `save_pvtk` reject it.
+
+On a grid, every field must satisfy
+`size(A,d) - overlaps[d] == g.nlocal[d] - 2*halowidths[d]`: `g.nlocal` is the
+size of a field with default overlaps, and each extra line is one more line
+shared with each neighbor.
+
+## Staggered fields
+
+Fields of different local sizes are exchanged in one call when their extra lines
+are shared lines. On a grid built for the cell-centered size, `field(g, A)`
+infers `overlaps = 2 .* halowidths .+ (size(A) .- g.nlocal)`, and bare arrays
+passed to `update_halo!` go through the same inference:
+
+```julia
+g = grid(t, (8, 8))
+Vx, Vy, P = zeros(9, 10), zeros(10, 9), zeros(8, 8)
+overlaps(field(g, Vx))       # (3, 4)
+update_halo!(g, Vx, Vy, P)   # overlaps (3, 4), (4, 3), (2, 2)
+```
+
+![Two ranks along one dimension on a grid with local size 8 and halo width 1. P has size 8 and overlap 2. Vx has size 9 and overlap 3. In both cases rank B starts 6 lines after rank A.](../assets/staggered.png)
+
+All three own `size(A,d) - overlaps[d] == 6` lines per rank in each dimension,
+so they line up physically and the coordinate helpers place them consistently.
+Arrays smaller than `g.nlocal` are rejected, as are explicit `overlaps` that
+disagree with the array size.
 
 ## Face halos for axial stencils
 
@@ -80,10 +95,12 @@ boundary slabs after finishing, and keep input fields unchanged throughout.
 For larger stencil radii, shrink the inner box accordingly.
 
 Peers must use matching regions, dimensions, field order, types, halo widths,
-and compatible slab sizes. Face mode rejects repeated dimensions and requires
-at least the halo width of owned cells in each requested dimension:
-`3*halowidths[d] <= size(data,d)`. Diagonal stencils and mixed derivatives that
-read edges or corners require `region=:full`. Both modes share the same
+and compatible slab sizes. Face mode rejects repeated dimensions. Both modes
+require `overlaps[d] + halowidths[d] <= size(data,d)` in each requested
+dimension (`3*halowidths[d]` with default overlaps), so the sent strip holds
+only owned cells. Dimensions with a single rank and no periodicity are
+exempt. Diagonal stencils and mixed derivatives that read edges or corners
+require `region=:full`. Both modes share the same
 one-pending-exchange-per-grid guard. More pending dimensions permit broader
 overlap, but do not guarantee that MPI progresses during computation.
 
@@ -102,7 +119,7 @@ julia --project=. examples/face_exchange.jl
 
 ## Overlapping independent computation ("hiding" communication)
 
-![Schematic timelines. Blocking: a kernel over the whole array, then update_halo!. Split phase: outer shell compute, start!, then the inner box overlapping the last-dimension communication, then finish!.](../assets/timeline.png)
+![Four schematic timelines. Blocking: a kernel over the whole array, then update_halo!. Full split: outer shell compute, start!, then the inner box overlapping the last-dimension communication, then finish!. Face split: start!, the inner box overlapping every requested dimension, finish!, then the boundary slabs. ParallelStencil macro on a GPU: outer slabs, then boundary updates and a blocking update_halo! on one stream while the inner box runs on another.](../assets/timeline.png)
 
 ```julia
 handle = halo_exchange_start!(g, f)
@@ -140,22 +157,33 @@ face exchange:
 end
 ```
 
-The macro expands this into the following schedule:
+On a GPU backend the macro expands this into the following schedule:
 
 1. Partition the first launch's range into nonoverlapping outer slabs and one
-   inner box.
-2. Launch `update_temperature!` once for every outer slab.
-3. Execute the remaining boundary-condition launches.
-4. Synchronize ParallelStencil so halo packing sees completed outer values.
-5. Start the HaloArrays exchange for `Tf`.
-6. Launch `update_temperature!` over the inner box.
-7. Finish the exchange in a `finally` clause.
+   inner box, and wait for work already queued on the task's stream.
+2. Launch `update_temperature!` for every outer slab on ParallelStencil's
+   high-priority streams, and wait for them.
+3. Launch `update_temperature!` over the inner box on a low-priority stream,
+   without waiting.
+4. On a high-priority stream, execute the remaining boundary-condition
+   launches and a blocking `update_halo!` for `Tf`.
+5. Wait for the inner box and restore the task's stream.
 
-Without `boundary_width=...`, the macro uses the componentwise maximum halo
-width of its fields. This is the smallest naturally inferred safe width. An
-explicit larger value is a tuning parameter: it increases the work completed
-before communication and reduces the inner work available for overlap. It
-does not alter `Field.halowidths`, MPI message sizes, or the computed result.
+Unlike the split API above, this overlaps **every** exchange dimension with
+the inner box: the exchange itself is the ordinary sequential one, run on
+another stream. With a CPU backend the macro runs the kernel and a blocking
+`update_halo!` instead.
+
+Without `boundary_width=...`, the macro uses the componentwise maximum of its
+fields' `overlaps` (`2*halowidths`, for default overlaps). That width is safe for
+any kernel whose launch index `i` writes array index `i + s` with
+`0 <= s <= halowidths`. A kernel known to write `i + halowidths`, like
+`update_temperature!`, is safe with the tighter `overlaps - halowidths`. The
+width is a tuning parameter: a larger value increases the work completed before
+communication and reduces the inner work available for overlap. It does not
+alter `Field.halowidths`, MPI message sizes, or the computed result. A value too
+small for the kernel's index mapping sends cells before the kernel has updated
+them.
 For `(16, 2, 2)`, overlap requires at least 33 points in the x range and at
 least 5 in the y/z ranges. If any range length is at most twice its width,
 the macro runs the full kernel, applies the boundary updates, synchronizes,
@@ -164,8 +192,8 @@ Ranges must start at `1`, matching ParallelStencil's partitioning contract.
 
 The first block statement must be the explicitly ranged computation to split.
 All later statements execute only once, before communication, and should be
-restricted to boundary data. They must not read values that are produced only
-by the still-unlaunched inner kernel. Applying physical boundary kernels on
+restricted to boundary data. On a GPU backend they run while the inner box
+computes, so they must not read or write values that the inner kernel writes. Applying physical boundary kernels on
 every rank is valid when halo exchange follows: received neighbor data
 overwrites provisional values at internal interfaces, while nonperiodic domain
 walls retain the imposed values.
@@ -241,7 +269,10 @@ buffers, since the last dimension's send/recv buffers stay live in the grid's
 cache until `finish!` unpacks them. Wrap `finish!` in a `try`/`finally` (as
 above) so it still runs if your inserted compute throws — an unfinished
 handle otherwise leaves the grid permanently "pending" and every later
-exchange on it will error. Treat the handle itself as opaque. Different
+exchange on it will error. Treat the handle itself as opaque, and finish it
+exactly once: finishing a handle a second time, or finishing an old handle
+after a newer exchange has started on the same grid, raises an error instead
+of unpacking the wrong buffers. Different
 `Grid`s remain fully independent — see
 [multiple grids](./concepts.md#multiple-grids) for communicator isolation.
 
@@ -287,3 +318,11 @@ Threaded packing is disabled by default. Opting in uses spawned tasks for large
 slabs when Julia has multiple threads (for example, `julia -t 4 --project=.`).
 The current threshold is 65,536 elements per slab. Tasks allocate, and MPI calls
 still run on the calling thread. Benchmark your workload before enabling this.
+
+## GPU fields
+
+`CuArray` and `ROCArray` fields are packed and unpacked on the device. By
+default the packed buffers are copied through host memory around each MPI call.
+With an MPI library built with CUDA or ROCm support,
+`grid(...; gpu_aware_mpi=true)` hands the device buffers to MPI directly. See
+[GPU arrays and GPU-aware MPI](./gpu.md) for setup and verification.

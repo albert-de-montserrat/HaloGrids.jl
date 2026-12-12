@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # SLURM submission + matrix driver for the diffusion3D GPU comparison
-# Runs blocking and communication-hiding variants for both HaloArrays and
+# Runs blocking and communication-hiding variants for both HaloGrids and
 # ImplicitGlobalGrid. Submit with:
 #   sbatch slurm_diffusion3d.sh
 #
 # #SBATCH directives and env vars mirror this workspace's own CI convention
 # for this cluster (see JustRelax.jl/ci/cscs-gh200.yml, JustPIC.jl/ci/cscs-gh200.yml):
 # a CSCS Alps GH200 system, `--uenv julia/25.5:v1 --view=juliaup`, Cray MPICH
-# GTL GPU support and CUDA-aware-MPI settings. Both workers can pass GPU
-# buffers directly to MPI when the system runtime supports it; the
-# JULIA_MPI_HAS_CUDA override informs MPI.jl about Cray MPICH's CUDA support.
+# GTL GPU support. IGG uses CUDA-aware MPI here (`IGG_CUDAAWARE_MPI=1`) while
+# HaloGrids stages through host memory unless `HG_GPU_AWARE_MPI=1` is exported;
+# slurm_cudaaware.sh runs the matched comparison.
 #
 # Adjust #SBATCH resources and the matrix arrays below for your allocation;
 # defaults assume a single GH200 quad-GPU node.
@@ -25,7 +25,7 @@ cd "$(dirname "$0")"
 
 export MPICH_GPU_SUPPORT_ENABLED=1
 export IGG_CUDAAWARE_MPI=1          # ImplicitGlobalGrid: real GPU-direct MPI transport on this cluster
-export JULIA_MPI_HAS_CUDA=true      # MPI.jl: Cray MPICH accepts CUDA buffers on this cluster
+export JULIA_MPI_HAS_CUDA=true      # Cray MPICH: tell MPI.jl that CUDA buffers are accepted
 export JULIA_CUDA_USE_COMPAT=false  # ImplicitGlobalGrid's own convention (see cscs-gh200.yml)
 UENV="julia/25.5:v1"
 
@@ -45,8 +45,8 @@ rm -f "$OUT"
 
 for n in "${NTASKS_MATRIX[@]}"; do
   for script in \
-    bench_haloarrays_diffusion3d.jl \
-    bench_haloarrays_diffusion3d_hide.jl \
+    bench_halogrids_diffusion3d.jl \
+    bench_halogrids_diffusion3d_hide.jl \
     bench_igg_diffusion3d.jl \
     bench_igg_diffusion3d_hide.jl; do
     echo "-- $script  gpus=$n  local_N=${N}^3 --" >&2

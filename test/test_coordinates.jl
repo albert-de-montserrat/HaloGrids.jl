@@ -16,7 +16,7 @@
 push!(LOAD_PATH, joinpath(@__DIR__, "..", "src"))
 using Test
 import MPI
-using HaloArrays
+using HaloGrids
 
 MPI.Init()
 comm = MPI.COMM_WORLD
@@ -63,12 +63,18 @@ end
     g2 = grid(t1, (3, 3); origin=(0.0, 0.0), origin_on_vertex=false)
     @test [x_g(i, 2.0, g2, f) for i in 1:3] ≈ [1.0, 3.0, 5.0]
 
-    # Vertex-origin, centered on the origin, even nlocal=4 (required for
-    # centered+origin_on_vertex, see grid.jl): symmetric spread around 0.
+    # Vertex-origin, centered on the origin, even nlocal=4: symmetric spread
+    # around 0, with the origin between two vertices (nglobal is even).
     g3 = grid(t1, (4, 4); origin=(0.0, 0.0), origin_on_vertex=true, centered=(true, true))
     f3 = field(zeros(4, 4); halowidths=(1, 1))
     @test [x_g(i, 1.0, g3, f3) for i in 1:4] ≈ [-1.5, -0.5, 0.5, 1.5]
     @test sum(x_g(i, 1.0, g3, f3) for i in 1:4) ≈ 0.0 atol=1e-12
+
+    # Vertex-origin, centered, odd nlocal=3: nglobal is odd, so the origin
+    # falls on the middle vertex.
+    g5 = grid(t1, (3, 3); origin=(0.0, 0.0), origin_on_vertex=true, centered=(true, true))
+    @test [x_g(i, 1.0, g5, f) for i in 1:3] ≈ [-1.0, 0.0, 1.0]
+    @test [y_g(i, 1.0, g5, f) for i in 1:3] ≈ [-1.0, 0.0, 1.0]
 
     # A nonzero origin just shifts everything by that amount.
     g4 = grid(t1, (3, 3); origin=(10.0, 0.0), origin_on_vertex=true)

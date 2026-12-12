@@ -1,25 +1,34 @@
-# Working on HaloArrays.jl
+# Working on HaloGrids.jl
 
-HaloArrays is a Julia package for explicit Cartesian MPI topologies and halo
+HaloGrids is a Julia package for explicit Cartesian MPI topologies and halo
 exchange in 2D and 3D. Read the relevant source and tests before editing.
 The current source is authoritative. `../REDESIGN_PLAN.md` (workspace parent, not
 in this repo) gives design context and may describe features that do not exist yet.
 
 This file is read by both Claude Code (via `CLAUDE.md`) and Codex. Keep it
 tool-neutral. Directory-specific rules live in `src/AGENTS.md`, `test/AGENTS.md`,
-and `docs/AGENTS.md`. Task playbooks live in `.agents/skills/`.
+and `docs/AGENTS.md`. Task playbooks live in `.agents/skills/`. After editing a
+skill, run `scripts/sync-agent-skills.sh` to mirror it into `.claude/skills/`
+and commit both.
 
 ## Repository map
 
-Core (`src/`, included in this order by `src/HaloArrays.jl`):
+Core (`src/`, included in this order by `src/HaloGrids.jl`):
 
 - `topology.jl`: `Topology`, `topology`, `subtopology`, `has_neighbor`.
+  `topology(dims)` and `subtopology` create a fresh communicator.
+  `topology(comm_cart)` stores the caller's communicator as is.
 - `field.jl`: `Field` with per-dimension `halowidths` and `overlaps`.
-- `exchange_cache.jl`: byte buffers, MPI requests, `pending` flag, `threaded_pack`.
-- `grid.jl`: `Grid`, local sizes (`nlocal` includes halo), owned cache.
-- `validation.jl`: shape and duplicate-array checks.
-- `backend.jl`: dispatch stubs (`is_cuarray`, `is_rocarray`, `pack_target`,
-  `unpack_source`, `stage_send!`, `stage_recv!`) that extensions override.
+- `exchange_cache.jl`: byte buffers, MPI requests, `pending` flag, `epoch`
+  counter, `threaded_pack`, `gpu_aware_mpi`, and the `gpu_cache` slot.
+- `grid.jl`: `Grid`, local sizes (`nlocal` includes halo), owned cache,
+  `nlocal_from_global`, and `field(grid, A)`, which infers `overlaps` from the
+  array size so staggered arrays need no manual wrapping.
+- `validation.jl`: shape and duplicate-array checks. The shape rule is
+  `size(data, d) - overlaps[d] == nlocal[d] - 2*halowidths[d]`.
+- `backend.jl`: dispatch stubs (`pack_target`, `unpack_source`, `stage_send!`,
+  `stage_recv!`, `mpi_sendbuf`, `mpi_recvbuf`, `prepare_mpi!`, `swap_stream!`)
+  that extensions override, plus the device-selection registry.
 - `halo_exchange.jl`: full exchange, `update_halo!`, split `halo_exchange_start!`/
   `halo_exchange_finish!`, `@hide_halo_communication` (needs ParallelStencil).
 - `face_exchange.jl`: `region=:faces` exchange, separate tag space and buffer slots.
@@ -32,22 +41,33 @@ Core (`src/`, included in this order by `src/HaloArrays.jl`):
 Optional backends. Each extension file in `ext/` is thin glue that `include`s
 real code from a same-named `src/*Ext/` directory:
 
-- `HaloArraysCUDAExt` + `src/CUDAExt/`: tested on this machine (GPU present).
-- `HaloArraysAMDGPUExt` + `src/AMDGPUExt/`: mirror of CUDA, untested (no AMD GPU).
-- `HaloArraysCellArraysExt` + `src/CellArraysExt/`: decomposes a `CellArray` into
+- `HaloGridsCUDAExt` + `src/CUDAExt/`: tested on this machine (GPU present).
+- `HaloGridsAMDGPUExt` + `src/AMDGPUExt/`: mirror of CUDA, untested (no AMD GPU).
+- `HaloGridsCellArraysExt` + `src/CellArraysExt/`: decomposes a `CellArray` into
   component views and reuses the normal `Field` path.
-- `HaloArraysHDF5Ext` + `src/HDF5Ext/`, `HaloArraysWriteVTKExt` + `src/WriteVTKExt/`.
-- `HaloArraysParallelStencilExt`: `@hide_halo_communication` implementation.
-- Device selection (rank-to-GPU) and CUDA/ROCm-aware MPI are out of scope.
+- `HaloGridsHDF5Ext` + `src/HDF5Ext/`, `HaloGridsWriteVTKExt` + `src/WriteVTKExt/`.
+- `HaloGridsParallelStencilExt`: `@hide_halo_communication` implementation. The
+  exception to the layout above: its code lives in `ext/` directly. It splits
+  the kernel across streams on GPU backends and runs a blocking schedule on CPU
+  backends.
+- Device selection: with CUDA/AMDGPU loaded, the first multi-rank `topology`
+  binds each rank to GPU `mod(node-local rank, visible GPUs)`; `select_device=false`
+  opts out. Backends register through `DEVICE_BACKENDS` in `src/backend.jl`.
+- GPU-aware MPI is opt-in per grid
+  (`grid(...; gpu_aware_mpi=true)`); GPU test files also run those cases when
+  `MPI.has_cuda()` is true, which requires running them against a CUDA-aware MPI
+  build rather than the default `MPICH_jll`.
 
 Other directories:
 
 - `test/`: standalone test files plus the subprocess driver `runtests.jl`.
-  `test/Project.toml` holds weakdeps the root project cannot load.
+  Weakdep tests get their packages from the root `[extras]`/`[targets]`
+  via `Pkg.test()`.
 - `docs/`: Documenter.jl + DocumenterVitepress site. `examples/`: runnable scripts.
-- `benchmarks/`: comparison harness against ImplicitGlobalGrid.jl. Gitignored
-  output, not correctness tests, not run by `test/runtests.jl`.
-- `summary.md`, `visualize.jl` (repo root) are local scratch; leave them alone.
+- `benchmarks/`: comparison harness against ImplicitGlobalGrid.jl, with cluster
+  runs under `benchmarks/cpu/` and `benchmarks/gpu/`. Not
+  correctness tests, not run by `test/runtests.jl`. `benchmarks/results*.csv`
+  are tracked and overwritten by every `run_comparison*.sh` run.
 
 ## Implementation conventions
 
@@ -57,8 +77,15 @@ Other directories:
 - Allow one unfinished exchange per grid. Finish earlier dimensions before packing
   later ones so corner data propagates. Face exchange (`region=:faces`) is the
   exception: it excludes transverse halos and keeps all requested dimensions pending.
+- A handle is valid for one finish. `halo_exchange_finish!` compares the
+  handle's `epoch` with the cache and errors on a second finish or a stale handle.
 - Use separate topologies (separate communicators) for independent concurrent
-  communication. Cache ownership alone does not isolate MPI tags.
+  communication. Cache ownership alone does not isolate MPI tags. A topology
+  built with `topology(comm_cart)` shares that communicator with its other
+  users, so it gives no such isolation.
+- Anything that reads `Field.overlaps` must change together: `sendrange`,
+  `face_range`, `coordinates.jl`, `validation.jl`, `check_widths`, the
+  ParallelStencil extension's `boundary_width`, and the I/O extensions.
 - Keep tuple specialization and the thin keyword/vararg wrapper pattern in
   exchange code. Measure allocations before simplifying a hot path.
 - Packing threads are opt-in (`threaded_pack` at `grid` construction). Never call
@@ -89,11 +116,10 @@ julia --project=. --startup-file=no -e 'using MPI; MPI.mpiexec() do exe; run(`$e
 ```
 
 The driver runs CPU files at 1, 2, 4, 8 ranks. Threaded files run at 1 and 2 ranks
-with `-t 4`. Files that need `test/Project.toml` (GPU, CellArrays, HDF5,
-ParallelStencil, WriteVTK) are skipped with a printed message unless
-`test/Manifest.toml` exists. Run
-`julia --project=test -e 'using Pkg; Pkg.instantiate()'` once to enable them.
-GPU files also skip when no functional GPU is present.
+with `-t 4`. Files that need weakdeps (GPU, CellArrays, HDF5, ParallelStencil,
+WriteVTK) are skipped with a printed message under `julia --project=. test/runtests.jl`.
+Run `julia --project=. -e 'using Pkg; Pkg.test()'` to include them; it installs the
+root `[targets]` test deps. GPU files also skip when no functional GPU is present.
 
 - Use focused tests while developing. Run the full MPI matrix for any change to
   communication, packing, topology, or grid code.
@@ -102,9 +128,10 @@ GPU files also skip when no functional GPU is present.
 - Report skipped checks and environment limits exactly. Do not claim a GPU, HDF5,
   or AMDGPU path passed if the driver skipped it.
 
-CI (`.github/workflows/ci.yml`) is CPU-only on Julia 1.9 and 1.x. It deletes
-`Manifest.toml`, runs `test/runtests.jl`, runs four `examples/*.jl` scripts, and
-builds docs. Keep code compatible with Julia 1.9 (`Project.toml` compat).
+CI (`.github/workflows/ci.yml`) is CPU-only on Julia 1.10 and 1.x. It deletes
+`Manifest.toml`, runs `test/runtests.jl`, runs four `examples/*.jl` scripts
+(`quickstart`, `hide_communication`, `face_exchange`, `diffusion3D`), and
+builds docs. Keep code compatible with Julia 1.10 (`Project.toml` compat).
 
 Documentation changes:
 

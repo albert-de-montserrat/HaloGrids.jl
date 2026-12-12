@@ -5,7 +5,7 @@
 # bytes/call, even at nprocs=1 self-periodic. Bisected the same way as the CPU
 # work (isolated, warmed-up, amortized @allocated measurements run *inside a
 # function*, comparing against a byte-for-byte-identical CPU Vector control to
-# separate "HaloArrays' code" from "CUDA.jl/GPUArrays.jl's own cost"), the
+# separate "HaloGrids' code" from "CUDA.jl/GPUArrays.jl's own cost"), the
 # floor comes from two costs entirely internal to CUDA.jl/GPUArrays.jl, not
 # from anything this package's code does:
 #
@@ -15,7 +15,7 @@
 #      code (`view(reinterpret(T, buf), 1:len)`) on a plain CPU `Vector{UInt8}`
 #      measures exactly 0 B — proving this is `CuArray`'s own construction
 #      cost (it needs to register/track a new device-memory reference for its
-#      GC-integrated buffer pool), not a HaloArrays.jl inlining failure. This
+#      GC-integrated buffer pool), not a HaloGrids.jl inlining failure. This
 #      part *is* addressed: `CUDACache`/`ROCCache` (src/CUDAExt/shared.jl,
 #      src/AMDGPUExt/shared.jl) now cache the constructed view itself
 #      (`ViewCache`/`cached_typed_view!`), keyed on `(eltype, len, rawlen)`,
@@ -25,15 +25,12 @@
 #      built before a resize would otherwise reference stale memory after one.
 #      Measured saving: ~3840 B/call for the 2-field/2-dim setup below (see
 #      REDESIGN_PLAN.md's GPU allocation audit for the before/after).
-#   2. ~1000-1200 B extra whenever a device `copyto!` has a non-contiguous
-#      (strided) source or destination — i.e. any halo pack/unpack in a
-#      dimension other than the array's leading one — versus ~112 B for a
-#      contiguous device copy. GPUArrays.jl falls back to its generic
-#      broadcast-kernel machinery for strided data; the exact same call
-#      (`copyto!(buf, view(A, ranges...))`, unmodified) measures 0 B on the
-#      CPU path. Not addressed here: fixing it would need a hand-rolled
-#      packing kernel, which this extension has deliberately avoided needing
-#      so far (see src/CUDAExt/halo_exchange.jl).
+#   2. A device `copyto!` with a non-contiguous (strided) source or
+#      destination goes through GPUArrays.jl's generic broadcast machinery:
+#      ~2.3 KB per call on CUDA.jl 6.3 (~1-1.2 KB on older versions) versus
+#      ~112 B for a contiguous copy. Addressed: strided slabs now use a
+#      one-line copy kernel (~670 B, CUDA.jl's own launch cost; see
+#      src/CUDAExt/halo_exchange.jl).
 #
 # Total scales with the number of pack/unpack/self-periodic-copy operations
 # per call (~field count x dimension count x 2 directions), not with array
@@ -70,7 +67,7 @@ if !CUDA.functional()
     exit(0)
 end
 
-using HaloArrays
+using HaloGrids
 
 function run_gpu_allocation_tests()
     MPI.Init()
@@ -78,55 +75,56 @@ function run_gpu_allocation_tests()
     rank = MPI.Comm_rank(comm)
     nprocs = MPI.Comm_size(comm)
 
-    t = topology((0, 0); comm=comm, periods=(true, true))
-    g = grid(t, (20, 20))
-    A = CuArray(fill(Float64(rank), 20, 20))
-    B = CuArray(fill(Float32(rank), 20, 20))
-    fA = field(A; halowidths=(1, 1))
-    fB = field(B; halowidths=(2, 1))
+    for gpu_aware_mpi in (MPI.has_cuda() ? (false, true) : (false,))
+        t = topology((0, 0); comm=comm, periods=(true, true))
+        g = grid(t, (20, 20); gpu_aware_mpi)
+        A = CuArray(fill(Float64(rank), 20, 20))
+        B = CuArray(fill(Float32(rank), 20, 20))
+        fA = field(A; halowidths=(1, 1))
+        fB = field(B; halowidths=(2, 1))
 
-    # Warmup: let device buffers grow to their high-water mark and every
-    # method specialization JIT-compile before measuring.
-    for _ in 1:5
-        update_halo!(g, fA, fB)
-    end
-    CUDA.synchronize()
+        # Warmup: let device buffers grow to their high-water mark and every
+        # method specialization JIT-compile before measuring.
+        for _ in 1:5
+            update_halo!(g, fA, fB)
+        end
+        CUDA.synchronize()
 
-    niter = 200
-    total_update = @allocated for _ in 1:niter
-        update_halo!(g, fA, fB)
-    end
-    CUDA.synchronize()
-    bytes_per_update = total_update / niter
+        niter = 200
+        total_update = @allocated for _ in 1:niter
+            update_halo!(g, fA, fB)
+        end
+        CUDA.synchronize()
+        bytes_per_update = total_update / niter
 
-    total_pair = @allocated for _ in 1:niter
-        h = halo_exchange_start!(g, fA, fB)
-        halo_exchange_finish!(h)
-    end
-    CUDA.synchronize()
-    bytes_per_pair = total_pair / niter
+        total_pair = @allocated for _ in 1:niter
+            h = halo_exchange_start!(g, fA, fB)
+            halo_exchange_finish!(h)
+        end
+        CUDA.synchronize()
+        bytes_per_pair = total_pair / niter
 
-    if rank == 0
-        println("nprocs=$nprocs  update_halo! (GPU): $bytes_per_update B/call  start!+finish!: $bytes_per_pair B/call")
-    end
+        if rank == 0
+            println("nprocs=$nprocs gpu_aware_mpi=$gpu_aware_mpi  update_halo! (GPU): $bytes_per_update B/call  start!+finish!: $bytes_per_pair B/call")
+        end
 
-    @testset "GPU steady-state allocation bound (nprocs=$nprocs)" begin
-        if nprocs == 1
-            # Self-periodic only (no real MPI transport): isolates the
-            # view-caching-reduced CuArray-wrapper-construction +
-            # strided-copy floor described above. Measured a stable
-            # 14336 B/call for this 2-field/2-dim setup (down from 18176
-            # before view caching) — tighter bound than nprocs>1 since this
-            # case has no real transport noise to allow for.
-            @test bytes_per_update < 20000
-            @test bytes_per_pair < 20000
-        else
-            # Real device<->host staging + MPI Isend/Irecv/Wait transport is
-            # also in play now, and genuinely noisy run-to-run (observed
-            # 16664-29981 B/call across repeated trials on this machine) —
-            # bound loosely enough to never be flaky against that.
-            @test bytes_per_update < 40000
-            @test bytes_per_pair < 40000
+        @testset "GPU steady-state allocation bound (nprocs=$nprocs, gpu_aware_mpi=$gpu_aware_mpi)" begin
+            if nprocs == 1
+                # Self-periodic only (no real MPI transport): isolates the
+                # CuArray-wrapper + copy floor described above. Measured a stable
+                # 8448 B/call for this 2-field/2-dim setup on CUDA.jl 6.3 (23296
+                # with the broadcast copyto! for strided slabs) — tighter bound
+                # than nprocs>1 since this case has no transport noise.
+                @test bytes_per_update < 12000
+                @test bytes_per_pair < 12000
+            else
+                # Real device<->host staging + MPI Isend/Irecv/Wait transport is
+                # also in play now, and genuinely noisy run-to-run (observed
+                # 16664-29981 B/call across repeated trials on this machine) —
+                # bound loosely enough to never be flaky against that.
+                @test bytes_per_update < 40000
+                @test bytes_per_pair < 40000
+            end
         end
     end
 

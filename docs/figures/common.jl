@@ -60,3 +60,33 @@ legend_patches(pairs...) = (
     [PolyElement(color = c, strokecolor = C.grid) for (c, _) in pairs],
     [l for (_, l) in pairs],
 )
+
+# One-dimensional view of two neighboring ranks, shared by overlaps.jl and staggered.jl.
+# `row!` colors `len` array lines by the rules of sendrange/recvrange in
+# src/halo_exchange.jl: halo 1:hw and len-hw+1:len, sent strips ol-hw+1:ol and
+# len-ol+1:len-ol+hw. `panel!` draws rank A above rank B, which starts len - ol lines later.
+function row!(ax, x0, y, len, hw, ol; label)
+    for i in 1:len
+        col = i <= hw || i > len - hw ? C.halo : C.inner
+        up_send = len - ol + 1 <= i <= len - ol + hw
+        lo_send = ol - hw + 1 <= i <= ol
+        (up_send || lo_send) && (col = C.send)
+        cells!(ax, x0 + i - 1, y, fill(col, 1, 1))
+    end
+    text!(ax, x0 - 0.5, y + 0.5; text = label, align = (:right, :center), color = C.ink, fontsize = 18, font = :bold)
+end
+
+function panel!(ax, len, hw, ol, y)
+    xB = len - ol
+    row!(ax, 0, y + 1.6, len, hw, ol; label = "rank A")
+    row!(ax, xB, y, len, hw, ol; label = "rank B")
+    # shared physical lines
+    lines!(ax, [Point2f(xB, y + 2.8), Point2f(xB, y - 0.2)]; color = C.mute, linewidth = 1.5, linestyle = :dot)
+    lines!(ax, [Point2f(len, y + 2.8), Point2f(len, y - 0.2)]; color = C.mute, linewidth = 1.5, linestyle = :dot)
+    bracket_y = y + 3.0
+    lines!(ax, [Point2f(xB, bracket_y - 0.1), Point2f(xB, bracket_y), Point2f(len, bracket_y), Point2f(len, bracket_y - 0.1)];
+        color = C.ink, linewidth = 2)
+    text!(ax, (xB + len) / 2, bracket_y + 0.15; text = "$ol shared lines (overlap)", align = (:center, :bottom), color = C.ink, fontsize = 16)
+    # A's upper send strip lands in B's lower halo
+    arrow!(ax, (len - ol + hw / 2, y + 1.5), (xB + hw / 2, y + 1.1); color = C.ink)
+end

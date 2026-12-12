@@ -20,9 +20,20 @@ t = topology((0, 0); periods=(true, false))
 
 Topology dimensions count MPI processes. A zero lets MPI choose that dimension;
 fixed dimensions must be compatible with the communicator size. Only two and
-three dimensions are supported. Every constructor call creates a fresh Cartesian
-communicator. `t.rank` and `t.coords` are zero-based; use `t.rank` when selecting
+three dimensions are supported. Every `topology(dims)` call creates a fresh
+Cartesian communicator. `t.rank` and `t.coords` are zero-based; use `t.rank` when selecting
 a root inside `t.comm`, since rank reordering is enabled by default.
+
+An existing Cartesian communicator, for example one shared with
+ImplicitGlobalGrid, can be used directly:
+
+```julia
+comm_cart = MPI.Cart_create(MPI.COMM_WORLD, [2, 2]; periodic=[true, false])
+t = topology(comm_cart)
+```
+
+This `Topology` stores `comm_cart` itself rather than a copy, so exchanges on it
+must not overlap with other communication on `comm_cart`.
 
 `t.neighbors[d]` contains the lower and upper neighbors along dimension `d`.
 Use `has_neighbor(rank)` to distinguish a real rank from `MPI.PROC_NULL`.
@@ -47,7 +58,11 @@ Field construction requires a bits element type, positive halo widths, and
 stencil; constructor validation alone does not establish that a numerical stencil
 is meaningful.
 
-All fields in an exchange must match `g.nlocal` and the grid dimensionality.
+All fields in an exchange must have the grid's dimensionality and satisfy
+`size(A,d) - overlaps[d] == g.nlocal[d] - 2*halowidths[d]` in every dimension:
+a field with default overlaps has size `g.nlocal`, and a staggered array that is
+`k` lines longer in dimension `d` has `overlaps[d]` larger by `k` (see
+[Staggered fields](./halo-exchange.md#Staggered-fields)).
 Fields may have different element types or halo widths. Use distinct backing
 arrays: duplicate array objects are rejected, but overlapping views are not
 comprehensively checked for aliasing.

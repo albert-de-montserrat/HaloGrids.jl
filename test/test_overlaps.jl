@@ -11,7 +11,7 @@
 push!(LOAD_PATH, joinpath(@__DIR__, "..", "src"))
 using Test
 import MPI
-using HaloArrays
+using HaloGrids
 
 MPI.Init()
 comm = MPI.COMM_WORLD
@@ -53,30 +53,35 @@ function expected_data(g, f; faces = false)
     return A
 end
 
+# `asize` is the local array size; the grid's `nlocal` is the size the same
+# array would have with default overlaps, `asize - (overlaps - 2*halowidths)`.
 const CASES = (
-    (nlocal = (9, 10), halowidths = (1, 1), overlaps = (3, 4)),
-    (nlocal = (9, 10), halowidths = (1, 1), overlaps = (2, 2)),
-    (nlocal = (12, 11), halowidths = (2, 1), overlaps = (5, 3)),
-    (nlocal = (8, 9, 10), halowidths = (1, 1, 1), overlaps = (2, 3, 4)),
-    (nlocal = (9, 9, 9), halowidths = (2, 1, 1), overlaps = (6, 2, 3)),
+    (asize = (9, 10), halowidths = (1, 1), overlaps = (3, 4)),
+    (asize = (9, 10), halowidths = (1, 1), overlaps = (2, 2)),
+    (asize = (12, 11), halowidths = (2, 1), overlaps = (5, 3)),
+    (asize = (8, 9, 10), halowidths = (1, 1, 1), overlaps = (2, 3, 4)),
+    (asize = (9, 9, 9), halowidths = (2, 1, 1), overlaps = (6, 2, 3)),
 )
 
-@testset "overlaps: $(c.nlocal) hw=$(c.halowidths) ol=$(c.overlaps) periodic=$periodic" for c in CASES,
+@testset "overlaps: $(c.asize) hw=$(c.halowidths) ol=$(c.overlaps) periodic=$periodic" for c in CASES,
     periodic in (false, true)
 
-    N = length(c.nlocal)
+    N = length(c.asize)
     t = topology(ntuple(_ -> 0, N); comm = comm, periods = ntuple(_ -> periodic, N))
-    g = grid(t, c.nlocal)
-    f = field(zeros(c.nlocal); halowidths = c.halowidths, overlaps = c.overlaps)
+    nl = c.asize .- (c.overlaps .- 2 .* c.halowidths)
+    g = grid(t, nl)
+    f = field(zeros(c.asize); halowidths = c.halowidths, overlaps = c.overlaps)
     @test overlaps(f) == c.overlaps
+    @test overlaps(field(g, zeros(c.asize); halowidths = c.halowidths)) == c.overlaps
 
     @testset "nglobal/iglobal" begin
         for d in 1:N
             ng = nglobal(g, f, d)
-            @test ng == t.dims[d] * (c.nlocal[d] - c.overlaps[d]) + c.overlaps[d] * !periodic
+            @test ng == t.dims[d] * (c.asize[d] - c.overlaps[d]) + c.overlaps[d] * !periodic
+            @test ng == t.dims[d] * (nl[d] - 2 * c.halowidths[d]) + c.overlaps[d] * !periodic
             if !periodic
-                @test iglobal(g, f, d, 1) == t.coords[d] * (c.nlocal[d] - c.overlaps[d]) + 1
-                t.coords[d] == t.dims[d] - 1 && @test iglobal(g, f, d, c.nlocal[d]) == ng
+                @test iglobal(g, f, d, 1) == t.coords[d] * (c.asize[d] - c.overlaps[d]) + 1
+                t.coords[d] == t.dims[d] - 1 && @test iglobal(g, f, d, c.asize[d]) == ng
             end
         end
     end
@@ -105,12 +110,107 @@ end
     t = topology((0, 0); comm = comm)
     g = grid(t, (9, 9))
     fa = field(zeros(9, 9))                              # default overlaps (2, 2)
-    fb = field(zeros(9, 9); overlaps = (3, 4))
+    fb = field(zeros(10, 11); overlaps = (3, 4))
     fa.data .= initial_data(g, fa)
     fb.data .= initial_data(g, fb)
     update_halo!(g, fa, fb)
     @test fa.data == expected_data(g, fa)
     @test fb.data == expected_data(g, fb)
+end
+
+# Staggered velocity components and a cell-centered pressure on one grid.
+@testset "staggered fields in one call (periodic=$periodic)" for periodic in (false, true)
+    t = topology((0, 0); comm = comm, periods = (periodic, periodic))
+    g = grid(t, (8, 8))
+    Vx, Vy, P = zeros(9, 10), zeros(10, 9), zeros(8, 8)
+    fVx, fVy, fP = field(g, Vx), field(g, Vy), field(g, P)
+    @test overlaps(fVx) == (3, 4)
+    @test overlaps(fVy) == (4, 3)
+    @test overlaps(fP) == (2, 2)
+    fs = (fVx, fVy, fP)
+
+    @testset "nglobal/iglobal" begin
+        for f in fs, d in 1:2
+            ol = overlaps(f)[d]
+            @test nglobal(g, f, d) == t.dims[d] * (8 - 2) + ol * !periodic
+            # Consecutive ranks' ranges share exactly `ol` lines.
+            stride = iglobal(g, f, d, 1; wrap_periodic = false) - (periodic ? -(ol ÷ 2) : 0) - 1
+            @test stride == t.coords[d] * (size(f, d) - ol)
+            @test size(f, d) - ol == 6
+        end
+    end
+
+    @testset "update_halo! with bare arrays" begin
+        for f in fs
+            f.data .= initial_data(g, f)
+        end
+        update_halo!(g, Vx, Vy, P)
+        for f in fs
+            @test f.data == expected_data(g, f)
+        end
+    end
+
+    @testset "split start!/finish!" begin
+        for f in fs
+            f.data .= initial_data(g, f)
+        end
+        halo_exchange_finish!(halo_exchange_start!(g, fs...))
+        for f in fs
+            @test f.data == expected_data(g, f)
+        end
+    end
+
+    @testset "region=:faces" begin
+        for f in fs
+            f.data .= initial_data(g, f)
+        end
+        update_halo!(g, Vx, Vy, P; region = :faces)
+        for f in fs
+            @test f.data == expected_data(g, f; faces = true)
+        end
+    end
+end
+
+@testset "3D, one staggered dimension (periodic=$periodic)" for periodic in (false, true)
+    t = topology((0, 0, 0); comm = comm, periods = (periodic, false, periodic))
+    g = grid(t, (6, 6, 6))
+    Vz, P = zeros(6, 6, 7), zeros(6, 6, 6)
+    fVz, fP = field(g, Vz), field(g, P)
+    @test overlaps(fVz) == (2, 2, 3)
+    for f in (fVz, fP)
+        f.data .= initial_data(g, f)
+    end
+    update_halo!(g, Vz, P)
+    @test fVz.data == expected_data(g, fVz)
+    @test fP.data == expected_data(g, fP)
+end
+
+@testset "staggered shape validation" begin
+    t = topology((0, 0); comm = comm)
+    g = grid(t, (8, 8))
+    # Inference.
+    @test overlaps(field(g, zeros(8, 8); halowidths = (2, 1))) == (4, 2)
+    @test overlaps(field(g, zeros(11, 8); halowidths = (2, 1))) == (7, 2)
+    @test_throws "smaller than grid.nlocal" field(g, zeros(7, 8))
+    @test_throws "smaller than grid.nlocal" update_halo!(g, zeros(8, 7))
+    # Explicit overlaps that disagree with the array size.
+    @test_throws "expected size (10, 8)" update_halo!(g, field(zeros(9, 8); overlaps = (4, 2)))
+    @test_throws "expected size (9, 8)" update_halo!(g, field(zeros(10, 8); overlaps = (3, 2)))
+    @test_throws "expected size (8, 8)" update_halo!(g, field(zeros(7, 8)))
+    @test_throws "expected size (8, 8)" update_halo!(g, field(zeros(9, 8)))
+    @test !g.excache.pending
+end
+
+# A staggered index can lie more than one period outside `1:nglobal`.
+@testset "iglobal periodic wrap, nglobal smaller than the array" begin
+    t = topology((1, 1); comm = MPI.COMM_SELF, periods = (true, false))
+    g = grid(t, (3, 6))
+    f = field(g, zeros(4, 6))
+    @test overlaps(f) == (3, 2)
+    @test nglobal(g, f, 1) == 1
+    @test iglobal(g, f, 1, 4; wrap_periodic = false) == 3
+    @test iglobal(g, f, 1, 4) == 1
+    @test all(i -> iglobal(g, f, 1, i) == 1, 1:4)
 end
 
 @testset "overlaps validation" begin

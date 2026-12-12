@@ -30,13 +30,13 @@ convenience wrappers for the first three dimensions, named and (for the
 coordinate functions) argument-ordered to match the old package's
 `x_g(ix, dx, A)` and similar.
 
-One simplification falls out for free: every `Field` exchanged on a `Grid`
-must already have `size(field.data) == grid.nlocal` exactly (enforced by
-`update_halo!`/`halo_exchange_start!`). The old package's coordinate helpers
-spend real complexity on arrays that are staggered relative to the base grid
-(`Vx = zeros(nx+1, ny, nz)`, for a face-centered velocity component) — that
-case cannot arise here, so there is no separate "array bigger/smaller than
-the grid" adjustment to reason about.
+Staggered arrays (`Vx = zeros(nx+1, ny, nz)` for a face-centered velocity
+component on a grid with `nlocal = (nx, ny, nz)`) are handled through the
+field's `overlaps`: the per-rank stride is `size(field.data, d) - overlaps[d]`,
+which equals `grid.nlocal[d] - 2*halowidths[d]` for every field accepted by
+`update_halo!`, so staggered and cell-centered fields with equal halo widths
+advance by the same number of lines per rank. `nglobal` of a staggered field is
+larger by `overlaps[d] - 2*halowidths[d]` on a non-periodic dimension.
 
 ## Worked example: initial conditions from physical position
 

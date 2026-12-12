@@ -18,15 +18,28 @@ eight ranks, or run focused files with an appropriate MPI.jl launcher while deve
 ## Continuous integration
 
 GitHub Actions runs on pushes, pull requests, and manual dispatches. The Julia
-jobs test Julia 1.9 and the latest stable 1.x release on Linux, using the full
-MPI and threaded test driver and the quickstart example. Dependencies are resolved
+jobs test Julia 1.10 and the latest stable 1.x release on Linux, using the full
+MPI and threaded test driver and four examples (`quickstart.jl`,
+`hide_communication.jl`, `face_exchange.jl`, `diffusion3D.jl`). Dependencies are resolved
 from `Project.toml` in each job rather than the development manifest. The CPU
 driver is invoked directly; the CUDA/AMDGPU extensions are implemented and
 tested locally (see the package's `REDESIGN_PLAN.md`) but CI does not install
-their test extras (`test/Project.toml`, gitignored `test/Manifest.toml`) —
+their test extras (the root `[extras]`/`[targets]`, installed by `Pkg.test()`) —
 doing so would add real, un-opted-into time and network cost to every job for
 runners that have no GPU to test against anyway. `test/runtests.jl` detects
 this and prints a one-line skip for the GPU test files rather than failing.
+
+The GPU test files also run `gpu_aware_mpi=true` cases when `MPI.has_cuda()`
+is `true`. The test driver launches ranks with MPI.jl's default `MPICH_jll`,
+which is not CUDA-aware, so it skips those cases. To run them, launch a GPU test
+file with a CUDA-aware MPI whose MPIPreferences are set for the `test`
+environment, for example:
+
+```sh
+mpiexec -n 2 julia --project=test --startup-file=no test/test_cuda.jl
+```
+
+See [GPU arrays and GPU-aware MPI](./guide/gpu.md) for configuring MPI.jl.
 
 A separate job builds this site with `docs/make.jl`. Documenter's own link and
 docstring checks run as part of that build.
@@ -79,9 +92,9 @@ not exported public API; array backends override the dispatch hooks through
 package extensions.
 
 ```@docs
-HaloArrays.check_fields
-HaloArrays.is_cuarray
-HaloArrays.pack_target
+HaloGrids.check_fields
+HaloGrids.pack_target
+HaloGrids.mpi_sendbuf
 ```
 
 ## Deployment

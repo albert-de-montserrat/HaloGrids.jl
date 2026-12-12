@@ -1,4 +1,4 @@
-# Correctness tests for the CUDA extension (src/CUDAExt/, ext/HaloArraysCUDAExt.jl).
+# Correctness tests for the CUDA extension (src/CUDAExt/, ext/HaloGridsCUDAExt.jl).
 #
 # Gated on CUDA.functional(): this machine has a real NVIDIA GPU, so this is
 # expected to actually run and pass here, not just compile — see
@@ -15,11 +15,34 @@ if !CUDA.functional()
     exit(0)
 end
 
-using HaloArrays
+using HaloGrids
 
 MPI.Init()
 comm = MPI.COMM_WORLD
 rank = MPI.Comm_rank(comm)
+
+# Device buffers go straight to MPI only when the library is CUDA-aware.
+const AWARE_MODES = MPI.has_cuda() ? (false, true) : (false,)
+rank == 0 && !MPI.has_cuda() &&
+    println("test_cuda.jl: MPI is not CUDA-aware; skipping gpu_aware_mpi=true cases.")
+
+# Runs before any other `topology` call in this file: only the first call over
+# more than one rank selects a device.
+@testset "topology binds each rank to a node-local GPU" begin
+    initial = CUDA.deviceid(CUDA.device())
+    topology((0, 0); comm=comm, select_device=false)
+    @test CUDA.deviceid(CUDA.device()) == initial
+
+    topology((0, 0); comm=comm)
+    comm_l = MPI.Comm_split_type(comm, MPI.COMM_TYPE_SHARED, rank)
+    expected = MPI.Comm_size(comm) > 1 ? mod(MPI.Comm_rank(comm_l), length(CUDA.devices())) : initial
+    @test CUDA.deviceid(CUDA.device()) == expected
+
+    # A later topology whose communicator orders the ranks differently keeps the device.
+    reversed = MPI.Comm_split(comm, 0, -rank)
+    topology((0, 0); comm=reversed)
+    @test CUDA.deviceid(CUDA.device()) == expected
+end
 
 # Same analytic model as test_halo_exchange.jl's check_halo (see that file
 # for the full rationale on encoding position, not just rank, and why the
@@ -74,12 +97,12 @@ function check_halo_gpu(grid::Grid{N}, f::Field{T,N}, dims, nlocal) where {T,N}
     return ok
 end
 
-@testset "update_halo! correctness on CuArray fields (N=$N, periods=$periods)" for N in (2, 3),
-    periods in (ntuple(_ -> false, N), ntuple(_ -> true, N))
+@testset "update_halo! correctness on CuArray fields (N=$N, periods=$periods, gpu_aware_mpi=$aware)" for N in (2, 3),
+    periods in (ntuple(_ -> false, N), ntuple(_ -> true, N)), aware in AWARE_MODES
 
     topo = topology(ntuple(_ -> 0, N); comm=comm, periods=periods)
     nlocal = ntuple(_ -> 6, N)
-    g = grid(topo, nlocal)
+    g = grid(topo, nlocal; gpu_aware_mpi=aware)
 
     A = CuArray(filled_array(Float64, rank, nlocal))
     B = CuArray(filled_array(Float32, rank, nlocal))
@@ -92,12 +115,17 @@ end
 
     @test check_halo_gpu(g, fA, 1:N, nlocal)
     @test check_halo_gpu(g, fB, 1:N, nlocal)
+    # MPI gets the extension's own buffers (device buffers, or page-locked host
+    # buffers when staged), so the core's host buffers never grow.
+    @test all(b -> all(isempty, b), g.excache.sendbufs) &&
+        all(b -> all(isempty, b), g.excache.recvbufs)
 end
 
-@testset "start!/finish! matches update_halo! on CuArray fields (N=$N)" for N in (2, 3)
+@testset "start!/finish! matches update_halo! on CuArray fields (N=$N, gpu_aware_mpi=$aware)" for N in (2, 3),
+    aware in AWARE_MODES
     topo = topology(ntuple(_ -> 0, N); comm=comm, periods=ntuple(_ -> true, N))
     nlocal = ntuple(_ -> 6, N)
-    g = grid(topo, nlocal)
+    g = grid(topo, nlocal; gpu_aware_mpi=aware)
     A = CuArray(filled_array(Float64, rank, nlocal))
     fA = field(A; halowidths=ntuple(_ -> 1, N))
 
@@ -108,10 +136,10 @@ end
     @test check_halo_gpu(g, fA, 1:N, nlocal)
 end
 
-@testset "mixed CPU and GPU fields in the same call" begin
+@testset "mixed CPU and GPU fields in the same call (gpu_aware_mpi=$aware)" for aware in AWARE_MODES
     topo = topology((0, 0); comm=comm, periods=(true, true))
     nlocal = (6, 6)
-    g = grid(topo, nlocal)
+    g = grid(topo, nlocal; gpu_aware_mpi=aware)
 
     Acpu = filled_array(Float64, rank, nlocal)
     Agpu = CuArray(filled_array(Float64, rank, nlocal))
@@ -122,6 +150,23 @@ end
 
     @test check_halo_gpu(g, fcpu, 1:2, nlocal)  # Array() on a CPU field's data is a no-op
     @test check_halo_gpu(g, fgpu, 1:2, nlocal)
+end
+
+# Staggered arrays on one grid; the CPU exchange (checked against a global-index
+# oracle in test_overlaps.jl) is the reference.
+@testset "staggered CuArray fields in one call (periods=$periods)" for periods in ((false, false), (true, true))
+    topo = topology((0, 0); comm=comm, periods=periods)
+    g = grid(topo, (8, 8))
+    Vx = filled_array(Float64, rank, (9, 10))
+    P = filled_array(Float64, rank, (8, 8))
+    dVx, dP = CuArray(Vx), CuArray(P)
+
+    update_halo!(g, Vx, P)
+    update_halo!(g, dVx, dP)
+
+    @test overlaps(field(g, dVx)) == (3, 4)
+    @test Array(dVx) == Vx
+    @test Array(dP) == P
 end
 
 @testset "GPU exchange on two concurrently-live Grids doesn't cross-talk" begin

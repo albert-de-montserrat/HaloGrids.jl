@@ -1,30 +1,27 @@
-# CPU (multi-threaded) benchmark worker for HaloArrays.jl: a ParallelStencil
-# `Threads`-backend port of HaloArrays.jl/examples/diffusion3D.jl's
-# Cp-weighted 3D heat diffusion physics (energy-conservation assertion kept
-# as a correctness gate before timing, checked after warmup rather than
-# after the full run so the gate is cheap relative to a large `niter`),
-# instrumented for this directory's metric set (walltime, GC pressure, host
-# memory allocation, effective throughput — see metrics_common.jl). Run
-# under `mpiexec`/`srun` by slurm_diffusion3d.sh, with `julia -tN` selecting
-# the ParallelStencil thread count. Rank 0 saves one result record to the
-# JLD2 path in `ARGS[3]`.
+# GPU (CUDA) benchmark worker for HaloGrids.jl: a CUDA port of
+# HaloGrids.jl/examples/diffusion3D.jl's Cp-weighted 3D heat diffusion
+# physics (energy-conservation assertion kept as a correctness gate before
+# timing, checked after warmup rather than after the full run so the gate is
+# cheap relative to a large `niter`), instrumented for this directory's
+# metric set (walltime, GC pressure, device memory footprint, effective
+# throughput — see metrics_common.jl). Run under `mpiexec`/`srun` by
+# slurm_diffusion3d.sh. Rank 0 saves one result record to the JLD2 path in
+# `ARGS[3]`.
 #
 # T_eff: this kernel's ideal minimal fused version reads {T, Cp} and writes
-# {T} => n_reads=2, n_writes=1 (see metrics_common.jl for the formula).
+# {T} => n_readwrite=1 (T), n_readonly=1 (Cp) (see metrics_common.jl for the formula).
 #
-# This variant uses HaloArrays' split-phase exchange macro. The outer-region
+# This variant uses HaloGrids' split-phase exchange macro. The outer-region
 # width is inferred from `Tf`'s halo widths; the macro updates that region and
 # the wall values, starts communication, updates the inner region while the
-# final-dimension exchange is pending, then finishes communication. The macro
-# itself (src/ParallelStencilExt) is backend-agnostic, so it needs no changes
-# from the CUDA sibling — only the ParallelStencil backend and array
-# construction below do.
+# final-dimension exchange is pending, then finishes communication.
 import Pkg
 Pkg.activate(joinpath(@__DIR__); io=devnull)
+using CUDA
 using ParallelStencil
-@init_parallel_stencil(Threads, Float64, 3)
+@init_parallel_stencil(CUDA, Float64, 3)
 import MPI
-using HaloArrays
+using HaloGrids
 include(joinpath(@__DIR__, "metrics_common.jl"))
 
 @parallel_indices (i, j, k) function flux_x!(qx, T, lam, dx)
@@ -88,9 +85,6 @@ end
     comm   = MPI.COMM_WORLD
     rank   = MPI.Comm_rank(comm)
     nprocs = MPI.Comm_size(comm)
-    let (base, ext) = splitext(output)
-        output = "$(base)_n$(nprocs)$(ext)"
-    end
 
     lam, cp_min = 1.0, 1.0
     lx, ly, lz  = 10.0, 10.0, 10.0
@@ -98,8 +92,9 @@ end
     hw = 1
 
     t  = topology((0, 0, 0); comm=comm, periods=(false, false, true))
-    g  = grid(t, (nx, ny, nz); origin_on_vertex=true)
-    Tf = field(zeros(Float64, nx, ny, nz); halowidths=(hw, hw, hw))
+    gpu_aware = env_flag("HG_GPU_AWARE_MPI")
+    g  = grid(t, (nx, ny, nz); origin_on_vertex=true, gpu_aware_mpi=gpu_aware)
+    Tf = field(CUDA.zeros(Float64, nx, ny, nz); halowidths=(hw, hw, hw))
     T  = Tf.data
     rank == 0 && println(
         "grid: local=($nx, $ny, $nz) global=($(nx_g(g, Tf)), $(ny_g(g, Tf)), $(nz_g(g, Tf))) nprocs=$nprocs")
@@ -107,14 +102,14 @@ end
     dy = ly / (ny_g(g, Tf) - 1)
     dz = lz / (nz_g(g, Tf) - 1)
 
-    Cp = [cp_min +
+    Cp = CuArray([cp_min +
             5 * exp(-(x_g(i, dx, g, Tf) - lx / 1.5)^2 - (y_g(j, dy, g, Tf) - ly / 2)^2 - (z_g(k, dz, g, Tf) - lz / 1.5)^2) +
             5 * exp(-(x_g(i, dx, g, Tf) - lx / 3.0)^2 - (y_g(j, dy, g, Tf) - ly / 2)^2 - (z_g(k, dz, g, Tf) - lz / 1.5)^2)
-        for i in 1:nx, j in 1:ny, k in 1:nz]
-    T .= [
+        for i in 1:nx, j in 1:ny, k in 1:nz])
+    T .= CuArray([
             100 * exp(-((x_g(i, dx, g, Tf) - lx / 2) / 2)^2 - ((y_g(j, dy, g, Tf) - ly / 2) / 2)^2 - ((z_g(k, dz, g, Tf) - lz / 3.0) / 2)^2) +
             50 * exp(-((x_g(i, dx, g, Tf) - lx / 2) / 2)^2 - ((y_g(j, dy, g, Tf) - ly / 2) / 2)^2 - ((z_g(k, dz, g, Tf) - lz / 1.5) / 2)^2)
-        for i in 1:nx, j in 1:ny, k in 1:nz]
+        for i in 1:nx, j in 1:ny, k in 1:nz])
     apply_vertical_noflux!(T, nx, ny, nz)
     update_halo!(g, Tf)
 
@@ -123,18 +118,16 @@ end
     total_energy() = global_sum(g, Float64(sum(Cp[owned...] .* T[owned...])))
     E0 = total_energy()
 
-    qx = zeros(Float64, nx - 1, ny - 2, nz - 2)
-    qy = zeros(Float64, nx - 2, ny - 1, nz - 2)
-    qz = zeros(Float64, nx - 2, ny - 2, nz - 1)
+    qx = CUDA.zeros(Float64, nx - 1, ny - 2, nz - 2)
+    qy = CUDA.zeros(Float64, nx - 2, ny - 1, nz - 2)
+    qz = CUDA.zeros(Float64, nx - 2, ny - 2, nz - 1)
     function step!()
-        # Explicit ranges (matching each qx/qy/qz's own, smaller-than-T
-        # shape) are required here: `@parallel kernel(qx, T, ...)` without
-        # them infers the launch size as the elementwise *max* over every
-        # array argument's size (qx and T disagree in every dimension), which
-        # silently walks 1 past T's bounds. This is backend-agnostic
-        # ParallelStencil behavior, not a Threads-only quirk — the gpu/
-        # sibling likely has the same latent out-of-bounds access, just not
-        # surfaced as an immediate Julia error there.
+        # Explicit ranges (matching each qx/qy/qz's own, smaller-than-T shape)
+        # are required here: `@parallel kernel(qx, T, ...)` without them infers
+        # the launch size as the elementwise *max* over every array argument's
+        # size (qx and T disagree in every dimension), which walks 1 past
+        # qx/qy/qz's bounds and T's — surfaces on CUDA as a BoundsError deep in
+        # kernel execution. See the CPU sibling for the same fix.
         @parallel (1:nx-1, 1:ny-2, 1:nz-2) flux_x!(qx, T, lam, dx)
         @parallel (1:nx-2, 1:ny-1, 1:nz-2) flux_y!(qy, T, lam, dy)
         @parallel (1:nx-2, 1:ny-2, 1:nz-1) flux_z!(qz, T, lam, dz)
@@ -154,28 +147,32 @@ end
         step!()
     end
     MPI.Barrier(comm)
+    CUDA.synchronize()
 
     E1 = total_energy()
     rel_drift = abs(E1 - E0) / abs(E0)
     rel_drift < 1e-6 || error(
-        "diffusion3D (HaloArrays, CPU): energy drifted by a relative $rel_drift after " *
-        "$warmup warmup steps (correctness gate failed).")
+        "diffusion3D (HaloGrids, GPU): energy drifted by a relative $rel_drift after " *
+        "$warmup warmup steps (correctness gate failed; not a GPU-precision quirk at this tolerance).")
 
     GC.gc()
     stats = @timed for _ in 1:niter
         step!()
     end
+    CUDA.synchronize()
 
-    gpu_bytes = @allocated for _ in 1:niter
+    gpu_bytes = CUDA.@allocated for _ in 1:niter
         step!()
     end
+    CUDA.synchronize()
 
     numel = nx * ny * nz
-    teff = t_eff_gbs(2, 1, numel, sizeof(Float64), stats.time / niter)
+    teff = t_eff_gbs(1, 1, numel, sizeof(Float64), stats.time / niter)
     peakbw = rank == 0 ? measure_peak_bandwidth_gbs() : 0.0
 
     if rank == 0
-        save_result(output, "HaloArraysHide", nprocs, N, niter, stats, gpu_bytes, teff, peakbw)
+        save_result(output, gpu_aware ? "HaloGridsHideAware" : "HaloGridsHide", nprocs, N, niter, stats, gpu_bytes, teff, peakbw;
+            transport=gpu_aware ? "device buffers" : "host-staged")
     end
     MPI.Barrier(comm)
     MPI.Finalize()

@@ -1,5 +1,5 @@
 # Correctness tests for the CellArrays extension (src/CellArraysExt/,
-# ext/HaloArraysCellArraysExt.jl).
+# ext/HaloGridsCellArraysExt.jl).
 #
 # Strategy: same analytic-rank-fill idea as test_halo_exchange.jl's
 # expected_value/check_halo, extended to distinguish cell components: cell
@@ -13,9 +13,9 @@
 push!(LOAD_PATH, joinpath(@__DIR__, "..", "src"))
 using Test
 import MPI
-using HaloArrays
+using HaloGrids
 using CellArrays: CellArrays, CPUCellArray
-using StaticArrays: SMatrix
+using StaticArrays: SMatrix, SVector
 
 MPI.Init()
 comm = MPI.COMM_WORLD
@@ -101,6 +101,24 @@ end
     halo_exchange_finish!(handle)
 
     @test check_cellarray(g, A, hw, 1:N, nlocal)
+end
+
+@testset "one-component CellArray matches a plain-array exchange (N=$N, B=$B, periods=$periods)" for N in (2, 3),
+    B in (0, 1),
+    periods in (ntuple(_ -> false, N), ntuple(_ -> true, N))
+
+    topo = topology(ntuple(_ -> 0, N); comm=comm, periods=periods)
+    nlocal = ntuple(_ -> 6, N)
+    g = grid(topo, nlocal)
+    A = CPUCellArray{SVector{1,Float64},B}(undef, nlocal)
+    v = CellArrays.field(A, (1,))
+    for (k, ci) in enumerate(CartesianIndices(v))
+        v[ci] = 1000 * rank + k
+    end
+    plain = Array(v)
+    update_halo!(g, A)
+    update_halo!(g, plain)
+    @test v == plain
 end
 
 @testset "scalar (Number) cell type is rejected with a clear error" begin

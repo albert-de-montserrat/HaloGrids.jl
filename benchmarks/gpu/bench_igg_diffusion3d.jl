@@ -1,7 +1,7 @@
 # GPU (CUDA) benchmark worker for ImplicitGlobalGrid.jl: same Cp-weighted 3D
-# heat diffusion physics as bench_haloarrays_diffusion3d.jl (its twin, see
+# heat diffusion physics as bench_halogrids_diffusion3d.jl (its twin, see
 # its header comment for the full rationale and T_eff read/write count),
-# using the same ParallelStencil CUDA kernels as the HaloArrays worker. This
+# using the same ParallelStencil CUDA kernels as the HaloGrids worker. This
 # is the blocking baseline: the full temperature update and wall kernels
 # complete before `update_halo!`. Rank 0 saves one result record to the JLD2
 # path in `ARGS[3]`.
@@ -78,6 +78,12 @@ end
 
     me, _, nprocs = init_global_grid(
         nx, ny, nz; periodx=0, periody=0, periodz=1, quiet=true)
+    # IGG reads IGG_CUDAAWARE_MPI itself but never checks that MPI accepts
+    # device buffers; fail here instead of crashing or corrupting halos.
+    gpu_aware = env_flag("IGG_CUDAAWARE_MPI")
+    gpu_aware && !MPI.has_cuda() && error(
+        "IGG_CUDAAWARE_MPI=1 but MPI.has_cuda() is false for $(MPI.identify_implementation()); " *
+        "with Cray MPICH set JULIA_MPI_HAS_CUDA=true and MPICH_GPU_SUPPORT_ENABLED=1.")
     me == 0 && println(
         "grid: local=($nx, $ny, $nz) global=($(nx_g()), $(ny_g()), $(nz_g())) nprocs=$nprocs")
     dx = lx / (nx_g() - 1)
@@ -147,11 +153,12 @@ end
     CUDA.synchronize()
 
     numel = nx * ny * nz
-    teff = t_eff_gbs(2, 1, numel, sizeof(Float64), stats.time / niter)
+    teff = t_eff_gbs(1, 1, numel, sizeof(Float64), stats.time / niter)
     peakbw = me == 0 ? measure_peak_bandwidth_gbs() : 0.0
 
     if me == 0
-        save_result(output, "ImplicitGlobalGrid", nprocs, N, niter, stats, gpu_bytes, teff, peakbw)
+        save_result(output, gpu_aware ? "ImplicitGlobalGridAware" : "ImplicitGlobalGrid", nprocs, N, niter, stats, gpu_bytes, teff, peakbw;
+            transport=gpu_aware ? "device buffers" : "host-staged")
     end
     MPI.Barrier(MPI.COMM_WORLD)
     finalize_global_grid()

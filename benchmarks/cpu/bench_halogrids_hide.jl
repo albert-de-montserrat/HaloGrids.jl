@@ -1,27 +1,27 @@
-# CPU (multi-threaded) benchmark worker for HaloArrays.jl's "hide
+# CPU (multi-threaded) benchmark worker for HaloGrids.jl's "hide
 # communication" pattern — a ParallelStencil `Threads`-backend port of
-# benchmarks/bench_haloarrays_hide.jl (itself a 3D generalization of
+# benchmarks/bench_halogrids_hide.jl (itself a 3D generalization of
 # examples/hide_communication.jl's overlap-vs-blocking concept to a
 # 7-point-Laplacian diffusion step), instrumented for this directory's
 # metric set (see metrics_common.jl). Run with `julia -tN` selecting the
 # ParallelStencil thread count. Rank 0 saves one result record to the JLD2
 # path in `ARGS[3]`.
 #
-# T_eff: the compute kernel reads {A} and writes {Anew} => n_reads=1,
-# n_writes=1 (field B is exchanged only to match communication volume, per
+# T_eff: the compute kernel reads {A} and writes {Anew} => one read-write pair (A -> Anew),
+# n_readwrite=1, n_readonly=0 (field B is exchanged only to match communication volume, per
 # the plain CPU worker's own comment — it's not part of the compute kernel,
 # so excluded here too).
 #
-# Unlike benchmarks/bench_haloarrays_hide.jl's plain nested for-loop, this
+# Unlike benchmarks/bench_halogrids_hide.jl's plain nested for-loop, this
 # uses a ParallelStencil kernel launched over the requested k-plane range —
-# same kernel shape as gpu/bench_haloarrays_hide.jl, just backed by
+# same kernel shape as gpu/bench_halogrids_hide.jl, just backed by
 # `Threads` instead of `CUDA`.
 import Pkg
 Pkg.activate(joinpath(@__DIR__); io=devnull)
 using ParallelStencil
 @init_parallel_stencil(Threads, Float64, 3)
 import MPI
-using HaloArrays
+using HaloGrids
 include(joinpath(@__DIR__, "metrics_common.jl"))
 
 @parallel_indices (i, j, k) function laplacian_kernel!(Anew, A, dt)
@@ -40,7 +40,7 @@ end
 
 # One overlapped diffusion step: safe k-planes launched while dimension 3's
 # exchange is outstanding, the two dimension-3-adjacent planes launched after
-# finish! — same split as benchmarks/bench_haloarrays_hide.jl (plain CPU) and
+# finish! — same split as benchmarks/bench_halogrids_hide.jl (plain CPU) and
 # examples/hide_communication.jl.
 function step_overlapped!(g, fA, fB, Anew, A, dt, N)
     handle = halo_exchange_start!(g, fA, fB; dims=(1, 2, 3))
@@ -106,11 +106,11 @@ function main()
     end
 
     numel = N * N * N
-    teff = t_eff_gbs(1, 1, numel, sizeof(Float64), stats.time / niter)
+    teff = t_eff_gbs(1, 0, numel, sizeof(Float64), stats.time / niter)
     peakbw = rank == 0 ? measure_peak_bandwidth_gbs() : 0.0
 
     if rank == 0
-        save_result(output, "HaloArrays", nprocs, N, niter, stats, gpu_bytes, teff, peakbw)
+        save_result(output, "HaloGrids", nprocs, N, niter, stats, gpu_bytes, teff, peakbw)
     end
     MPI.Barrier(comm)
     MPI.Finalize()

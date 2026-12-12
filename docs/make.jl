@@ -1,13 +1,13 @@
 using Documenter
 using DocumenterVitepress
-using HaloArrays
+using HaloGrids
 
 makedocs(;
-    sitename = "HaloArrays.jl",
+    sitename = "HaloGrids.jl",
     authors = "Albert de Montserrat",
-    modules = [HaloArrays],
+    modules = [HaloGrids],
     format = DocumenterVitepress.MarkdownVitepress(
-        repo = "github.com/albert-de-montserrat/HaloArrays.jl",
+        repo = "github.com/albert-de-montserrat/HaloGrids.jl",
         devbranch = "master",
         devurl = "dev",
     ),
@@ -20,6 +20,7 @@ makedocs(;
             "Topologies, grids, and fields" => "guide/concepts.md",
             "Halo exchange" => "guide/halo-exchange.md",
             "Hiding communication and boundary widths" => "guide/hide-communication.md",
+            "GPU arrays and GPU-aware MPI" => "guide/gpu.md",
             "Gathering arrays" => "guide/gather.md",
             "MPI/HDF5 file I/O" => "guide/hdf5-io.md",
             "Parallel ParaView (pvtk) I/O" => "guide/pvtk-io.md",
@@ -35,7 +36,7 @@ makedocs(;
 )
 
 DocumenterVitepress.deploydocs(;
-    repo = "github.com/albert-de-montserrat/HaloArrays.jl",
+    repo = "github.com/albert-de-montserrat/HaloGrids.jl",
     target = joinpath(@__DIR__, "build"),
     branch = "gh-pages",
     devbranch = "master",

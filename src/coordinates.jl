@@ -10,28 +10,27 @@ per-field quantity, not a pure `Grid` property: two fields with different
 number of cells duplicated across a rank boundary (`2*halowidths[dim]`) is
 part of the accounting.
 
-Unlike the old package's `nx_g`/`ny_g`/`nz_g`, there is no separate
-"local array bigger/smaller than the base grid" adjustment: every `Field`
-exchanged on a `Grid` must have `size(field.data) == grid.nlocal` exactly
-(see [`check_fields`](@ref)), so that source of complexity in the old
-`_adjust_nx_g` simply does not exist here — this is the direct benefit of
-"one halo-width concept" for the coordinate layer, not just the exchange
-one.
+A field's local array may be larger than `grid.nlocal` (a staggered array):
+[`check_fields`](@ref) requires `size(field.data, d) - overlaps[d] ==
+grid.nlocal[d] - 2*halowidths[d]`, so every field with equal `halowidths`
+owns the same number of lines per rank, and the extra lines of a larger array
+are shared with its neighbors through its larger `overlaps`.
 
-Derivation: each rank owns `nlocal[dim] - 2*halowidths[dim]` cells that are
-not duplicated with a neighbor, plus, on a non-periodic domain, the outer
-`halowidths[dim]` cells at each of the two global edges are genuine domain
-cells (not halo from a neighbor that doesn't exist) and must be counted
-once, not zero times:
+Derivation: with `n = size(field.data, dim)` and `ol = overlaps[dim]`, each
+rank owns `n - ol` lines that are not duplicated with a neighbor, plus, on a
+non-periodic domain, the `ol` lines shared across each global edge are genuine
+domain lines counted once:
 
-`nglobal[dim] = dims[dim] * (nlocal[dim] - 2*halowidths[dim]) + 2*halowidths[dim] * !periods[dim]`
+`nglobal[dim] = dims[dim] * (n - ol) + ol * !periods[dim]`
+
+With default overlaps (`ol = 2*halowidths[dim]`, `n = grid.nlocal[dim]`) this is
+`dims[dim] * (nlocal[dim] - 2*halowidths[dim]) + 2*halowidths[dim] * !periods[dim]`.
 """
 function nglobal(grid::Grid{N}, field::Field{T,N}, dim::Integer) where {T,N}
     1 <= dim <= N || error("dim=$dim out of range for a $N-dimensional grid.")
     ol = field.overlaps[dim]
     dims = grid.topology.dims[dim]
-    nlocal = grid.nlocal[dim]
-    return dims * (nlocal - ol) + ol * !grid.topology.periods[dim]
+    return dims * (size(field.data, dim) - ol) + ol * !grid.topology.periods[dim]
 end
 
 """
@@ -65,7 +64,7 @@ rather than a real neighboring cell.
 
 # Examples
 ```julia
-grid = HaloArrays.grid(topology((2,1)), (10, 8))
+grid = HaloGrids.grid(topology((2,1)), (10, 8))
 f = field(zeros(10, 8))
 iglobal(grid, f, 1, 1)   # first local index (including halo) -> its global index
 ```
@@ -75,14 +74,11 @@ function iglobal(grid::Grid{N}, field::Field{T,N}, dim::Integer, i::Integer;
     1 <= dim <= N || error("dim=$dim out of range for a $N-dimensional grid.")
     ol = field.overlaps[dim]
     coord = grid.topology.coords[dim]
-    nlocal = grid.nlocal[dim]
     periodic = grid.topology.periods[dim]
     ig0 = periodic ? -(ol ÷ 2) : 0
-    ig = coord * (nlocal - ol) + i + ig0
+    ig = coord * (size(field.data, dim) - ol) + i + ig0
     if periodic && wrap_periodic
-        ng = nglobal(grid, field, dim)
-        ig > ng && (ig -= ng)
-        ig < 1 && (ig += ng)
+        ig = mod1(ig, nglobal(grid, field, dim))
     end
     return ig
 end
@@ -120,10 +116,9 @@ width `dx`, so there is an extra half-cell margin at either edge). When
 global index `1` (vertex case) or the left edge of the domain (cell-center
 case).
 
-Does not attempt to replicate the old package's staggered-array coordinate
-adjustment (`nx_g(A)`'s "array bigger/smaller than the base grid" case):
-since every `Field` on a `Grid` must share `grid.nlocal` exactly, that case
-cannot arise here — see [`nglobal`](@ref).
+Staggered fields (local array larger than `grid.nlocal`) are handled through
+[`nglobal`](@ref) and [`iglobal`](@ref), which use the field's own size and
+`overlaps`.
 """
 function coord_g(grid::Grid{N}, field::Field{T,N}, dim::Integer, i::Integer, dx::Real) where {T,N}
     ig = iglobal(grid, field, dim, i; wrap_periodic = false)

@@ -1,12 +1,12 @@
-# GPU (CUDA) benchmark worker for HaloArrays.jl's "hide communication"
-# pattern — a CUDA port of benchmarks/bench_haloarrays_hide.jl (itself a 3D
+# GPU (CUDA) benchmark worker for HaloGrids.jl's "hide communication"
+# pattern — a CUDA port of benchmarks/bench_halogrids_hide.jl (itself a 3D
 # generalization of examples/hide_communication.jl's overlap-vs-blocking
 # concept to a 7-point-Laplacian diffusion step), instrumented for this
 # directory's metric set (see metrics_common.jl). Rank 0 saves one result
 # record to the JLD2 path in `ARGS[3]`.
 #
-# T_eff: the compute kernel reads {A} and writes {Anew} => n_reads=1,
-# n_writes=1 (field B is exchanged only to match communication volume, per
+# T_eff: the compute kernel reads {A} and writes {Anew} => one read-write pair (A -> Anew),
+# n_readwrite=1, n_readonly=0 (field B is exchanged only to match communication volume, per
 # the CPU worker's own comment — it's not part of the compute kernel, so
 # excluded here too).
 #
@@ -19,7 +19,7 @@ using CUDA
 using ParallelStencil
 @init_parallel_stencil(CUDA, Float64, 3)
 import MPI
-using HaloArrays
+using HaloGrids
 include(joinpath(@__DIR__, "metrics_common.jl"))
 
 @parallel_indices (i, j, k) function laplacian_kernel!(Anew, A, dt)
@@ -38,7 +38,7 @@ end
 
 # One overlapped diffusion step: safe k-planes launched while dimension 3's
 # exchange is outstanding, the two dimension-3-adjacent planes launched after
-# finish! — same split as bench_haloarrays_hide.jl (CPU) and
+# finish! — same split as bench_halogrids_hide.jl (CPU) and
 # examples/hide_communication.jl.
 function step_overlapped!(g, fA, fB, Anew, A, dt, N)
     handle = halo_exchange_start!(g, fA, fB; dims=(1, 2, 3))
@@ -81,7 +81,7 @@ function main()
 
     # Correctness gate, once, before any timing: overlapped split must match
     # the blocking reference exactly. Host-side comparison since a GPU field
-    # never leaves the device otherwise (mirrors HaloArrays.jl's own
+    # never leaves the device otherwise (mirrors HaloGrids.jl's own
     # test/test_cuda.jl methodology).
     Aref, Bref = copy(A), copy(B)
     fAref = field(Aref; halowidths=(1, 1, 1))
@@ -110,11 +110,11 @@ function main()
     CUDA.synchronize()
 
     numel = N * N * N
-    teff = t_eff_gbs(1, 1, numel, sizeof(Float64), stats.time / niter)
+    teff = t_eff_gbs(1, 0, numel, sizeof(Float64), stats.time / niter)
     peakbw = rank == 0 ? measure_peak_bandwidth_gbs() : 0.0
 
     if rank == 0
-        save_result(output, "HaloArrays", nprocs, N, niter, stats, gpu_bytes, teff, peakbw)
+        save_result(output, "HaloGrids", nprocs, N, niter, stats, gpu_bytes, teff, peakbw)
     end
     MPI.Barrier(comm)
     MPI.Finalize()

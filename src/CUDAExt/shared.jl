@@ -1,8 +1,6 @@
-import HaloArrays
-import HaloArrays: ExchangeCache, typed_buf!
+import HaloGrids
+import HaloGrids: ExchangeCache, typed_buf!
 using CUDA
-
-HaloArrays.is_cuarray(::AnyCuArray) = true
 
 """
     ViewCache
@@ -49,35 +47,73 @@ function cached_typed_view!(vc::ViewCache, raw::CuVector{UInt8}, ::Type{T}, len:
     return v
 end
 
+const PinnedVector = CuArray{UInt8,1,CUDA.HostMemory}
+
+"""
+    PinnedBuffer
+
+One page-locked host byte buffer for staged (non-GPU-aware) transport. `dev`
+owns the memory and is mapped into the device address space, so pack and
+unpack kernels read and write it directly; `host` aliases the same bytes as a
+plain `Vector{UInt8}` for MPI. This replaces packing into a device buffer
+and copying it to a pageable host buffer: no separate copy per message, and
+no pageable transfers (on 4 GH200s those measured a staged diffusion3D step
+2x slower for the first few hundred steps of every run, cause not isolated).
+"""
+mutable struct PinnedBuffer
+    dev::PinnedVector
+    host::Vector{UInt8}
+    view::ViewCache
+end
+PinnedBuffer() = PinnedBuffer(PinnedVector(undef, 0), UInt8[], ViewCache())
+
+# Typed device view of `pb`'s first `len` elements, reallocating when it is too
+# small. The replaced buffer is left to the GC rather than freed here: unpack
+# kernels from the previous exchange may still be reading it.
+function pinned_view!(pb::PinnedBuffer, ::Type{T}, len::Integer) where {T}
+    nbytes = len * sizeof(T)
+    if length(pb.dev) < nbytes || length(pb.dev) % sizeof(T) != 0
+        n = cld(max(nbytes, 2 * length(pb.dev)), sizeof(T)) * sizeof(T)
+        pb.dev = PinnedVector(undef, n)
+        pb.host = unsafe_wrap(Array, pb.dev)
+        pb.view = ViewCache()
+    end
+    return cached_typed_view!(pb.view, pb.dev, T, len)
+end
+
 """
     CUDACache
 
 Per-`Grid`-owned device-buffer pool for GPU halo exchange, lazily constructed
 into `ExchangeCache.gpu_cache` (see `src/backend.jl` and `src/exchange_cache.jl`
-in HaloArrays.jl) on this grid's first `CuArray` field — never module-global,
+in HaloGrids.jl) on this grid's first `CuArray` field — never module-global,
 same rule as `ExchangeCache` itself. Structurally mirrors `ExchangeCache`'s own
 `sendbufs`/`recvbufs`: one raw byte buffer per `(field position, neighbor)`,
-grown on demand by the same `typed_buf!` HaloArrays already uses for its host
+grown on demand by the same `typed_buf!` HaloGrids already uses for its host
 buffers (it is generic over `AbstractVector{UInt8}` for exactly this reason).
 `sendviews`/`recvviews` cache the typed view derived from each raw buffer —
-see `ViewCache` above.
+see `ViewCache` above. A grid built with `gpu_aware_mpi=true` packs into these
+device buffers and hands them to MPI.
 
-Never holds an MPI request or touches MPI directly — `ExchangeCache.reqs`
-remains the only request array regardless of a field's array type. The CUDA
-halo exchange extension can pass these raw device buffers directly to an MPI
-runtime that reports CUDA-buffer support; otherwise it stages through the
-host `sendbuf`/`recvbuf` buffers.
+Otherwise packing and unpacking use `pinnedsend`/`pinnedrecv` (see
+`PinnedBuffer`), and the core's host `sendbufs`/`recvbufs` stay unused for
+`CuArray` fields. Never holds an MPI request or touches MPI directly —
+`ExchangeCache.reqs` remains the only request array regardless of a field's
+array type.
 """
 mutable struct CUDACache
     sendbufs::Vector{NTuple{2,CuVector{UInt8}}}
     recvbufs::Vector{NTuple{2,CuVector{UInt8}}}
     sendviews::Vector{NTuple{2,ViewCache}}
     recvviews::Vector{NTuple{2,ViewCache}}
+    pinnedsend::Vector{NTuple{2,PinnedBuffer}}
+    pinnedrecv::Vector{NTuple{2,PinnedBuffer}}
 end
 
 CUDACache() = CUDACache(
     NTuple{2,CuVector{UInt8}}[], NTuple{2,CuVector{UInt8}}[],
     NTuple{2,ViewCache}[], NTuple{2,ViewCache}[],
+    NTuple{2,PinnedBuffer}[], NTuple{2,PinnedBuffer}[],
 )
 
 function ensure_capacity!(gc::CUDACache, nfields::Integer)
@@ -86,6 +122,8 @@ function ensure_capacity!(gc::CUDACache, nfields::Integer)
         push!(gc.recvbufs, (CuVector{UInt8}(undef, 0), CuVector{UInt8}(undef, 0)))
         push!(gc.sendviews, (ViewCache(), ViewCache()))
         push!(gc.recvviews, (ViewCache(), ViewCache()))
+        push!(gc.pinnedsend, (PinnedBuffer(), PinnedBuffer()))
+        push!(gc.pinnedrecv, (PinnedBuffer(), PinnedBuffer()))
     end
     return nothing
 end
@@ -112,4 +150,14 @@ function gpu_recvbuf(cache::ExchangeCache, i::Integer, n::Integer, ::Type{T}, le
     gc = cuda_cache!(cache)
     ensure_capacity!(gc, i)
     return cached_typed_view!(gc.recvviews[i][n], gc.recvbufs[i][n], T, len)
+end
+function pinned_sendbuf(cache::ExchangeCache, i::Integer, n::Integer, ::Type{T}, len::Integer) where {T}
+    gc = cuda_cache!(cache)
+    ensure_capacity!(gc, i)
+    return pinned_view!(gc.pinnedsend[i][n], T, len)
+end
+function pinned_recvbuf(cache::ExchangeCache, i::Integer, n::Integer, ::Type{T}, len::Integer) where {T}
+    gc = cuda_cache!(cache)
+    ensure_capacity!(gc, i)
+    return pinned_view!(gc.pinnedrecv[i][n], T, len)
 end
