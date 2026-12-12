@@ -1,4 +1,4 @@
-# CUDA-aware-MPI benchmark matching the root IGG.jl constant-field stencil.
+# CUDA-aware-MPI benchmark matching the IGG.jl constant-field stencil.
 import Pkg
 Pkg.activate(@__DIR__; io=devnull)
 using CUDA

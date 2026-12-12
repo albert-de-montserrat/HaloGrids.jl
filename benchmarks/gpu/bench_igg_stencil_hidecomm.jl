@@ -1,4 +1,4 @@
-# CUDA-aware-MPI benchmark matching the root IGG_hidecomm.jl loop.
+# CUDA-aware-MPI benchmark matching the IGG_hidecomm.jl loop.
 import Pkg
 Pkg.activate(@__DIR__; io=devnull)
 using CUDA

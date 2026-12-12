@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run matched GPU workers for root IGG.jl / IGG_hidecomm.jl and their
+# Run matched GPU workers for IGG.jl / IGG_hidecomm.jl and their
 # HaloGrids counterparts on a SLURM cluster. Adapt the resource and uenv
 # directives to the target site.
 #
