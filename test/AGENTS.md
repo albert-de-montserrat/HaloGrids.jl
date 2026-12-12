@@ -5,7 +5,7 @@ Also follow the root `AGENTS.md`. Use the `run-tests` skill to choose a command.
 - Name files `test_*.jl`. The driver runs every such file automatically.
   `plan` in `runtests.jl` picks rank counts and flags from the file name;
   extend it for a new special case.
-- A test needing CUDA, AMDGPU, CellArrays, HDF5, ParallelStencil, WriteVTK, or
+- A test needing CUDA, AMDGPU, CellArrays, HDF5, KernelAbstractions, ParallelStencil, WriteVTK, or
   ReadVTK runs under `Pkg.test()`. Name it so `plan` marks it as needing
   weakdeps, and add the package to root `[extras]`/`[targets]`.
   Never add those packages to the root `[deps]`.

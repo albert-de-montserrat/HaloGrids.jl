@@ -50,6 +50,12 @@ real code from a same-named `src/*Ext/` directory:
   exception to the layout above: its code lives in `ext/` directly. It splits
   the kernel across streams on GPU backends and runs a blocking schedule on CPU
   backends.
+- `HaloGridsKernelAbstractionsExt` + `src/KernelAbstractionsExt/`:
+  `@hide_halo_communication` for a `kernel!(args...; ndrange=ranges)` launch. The
+  core macro picks the extension from the first statement (`@parallel` selects
+  ParallelStencil). It reaches streams only through the `priority_stream`,
+  `swap_stream!` and `implicit_sync!` seams of `src/backend.jl`, which the GPU
+  extensions implement; without a priority stream it runs blocking.
 - Device selection: with CUDA/AMDGPU loaded, the first multi-rank `topology`
   binds each rank to GPU `mod(node-local rank, visible GPUs)`; `select_device=false`
   opts out. Backends register through `DEVICE_BACKENDS` in `src/backend.jl`.
@@ -85,7 +91,7 @@ Other directories:
   users, so it gives no such isolation.
 - Anything that reads `Field.overlaps` must change together: `sendrange`,
   `face_range`, `coordinates.jl`, `validation.jl`, `check_widths`, the
-  ParallelStencil extension's `boundary_width`, and the I/O extensions.
+  `boundary_width` in `src/halo_exchange.jl` (both `@hide_halo_communication` extensions), and the I/O extensions.
 - Keep tuple specialization and the thin keyword/vararg wrapper pattern in
   exchange code. Measure allocations before simplifying a hot path.
 - Packing threads are opt-in (`threaded_pack` at `grid` construction). Never call
@@ -116,7 +122,7 @@ julia --project=. --startup-file=no -e 'using MPI; MPI.mpiexec() do exe; run(`$e
 ```
 
 The driver runs CPU files at 1, 2, 4, 8 ranks. Threaded files run at 1 and 2 ranks
-with `-t 4`. Files that need weakdeps (GPU, CellArrays, HDF5, ParallelStencil,
+with `-t 4`. Files that need weakdeps (GPU, CellArrays, HDF5, KernelAbstractions, ParallelStencil,
 WriteVTK) are skipped with a printed message under `julia --project=. test/runtests.jl`.
 Run `julia --project=. -e 'using Pkg; Pkg.test()'` to include them; it installs the
 root `[targets]` test deps. GPU files also skip when no functional GPU is present.

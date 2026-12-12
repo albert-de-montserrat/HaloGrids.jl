@@ -10,9 +10,11 @@ The split applies to device backends such as CUDA and AMDGPU. With a CPU
 backend (`Threads` or `Polyester`), the macro always takes the blocking
 schedule; see [CPU backends run blocking](#cpu-backends-run-blocking).
 
-Loading `ParallelStencil` activates this optional macro. The underlying
+Loading `ParallelStencil` activates this optional macro. `KernelAbstractions`
+activates a second form for its kernels; see
+[KernelAbstractions kernels](#kernelabstractions-kernels). The underlying
 `halo_exchange_start!` / `halo_exchange_finish!` API also works without
-ParallelStencil; see [Halo exchange](./halo-exchange.md).
+either package; see [Halo exchange](./halo-exchange.md).
 
 ## What the numbers mean
 
@@ -122,6 +124,12 @@ runs while the inner box computes. The high priority lets the boundary
 updates and the small pack and unpack kernels start while the inner box
 occupies the device. The task's stream is restored in a `finally` clause, and
 the macro returns only after the exchange and the inner box have finished.
+
+The inner box and the exchange use the exchanged arrays at the same time, on
+disjoint cells. CUDA.jl and AMDGPU.jl normally make the second stream wait for
+the first, so the macro switches implicit synchronization off for the exchanged
+arrays during the overlap and on again afterwards; see
+[KernelAbstractions kernels](#kernelabstractions-kernels) for the consequences.
 
 The split API ([`halo_exchange_start!`](@ref) / [`halo_exchange_finish!`](@ref))
 works differently: with one stream, only the last dimension of a full
@@ -266,6 +274,62 @@ Compare with the blocking implementation as well. The split adds kernel
 launches and stream synchronizations, and without GPU-aware MPI the exchange
 also passes through host memory. The schedule allows overlap, but a speedup
 must be measured for the actual workload.
+
+## KernelAbstractions kernels
+
+The same macro accepts a KernelAbstractions launch as its first statement.
+Loading `KernelAbstractions` (0.10 or newer) activates this form; `CUDA` and
+`AMDGPU` load it already. The kernel call must carry an `ndrange` keyword, and
+the kernel must take its indices from `@index(Global, ...)`:
+
+```julia
+using KernelAbstractions
+
+@kernel function update_temperature!(T2, T, dt)
+    i, j, k = @index(Global, NTuple)
+    T2[i + 1, j + 1, k + 1] = T[i + 1, j + 1, k + 1] + dt * (
+        T[i, j + 1, k + 1] + T[i + 2, j + 1, k + 1] + T[i + 1, j, k + 1] +
+        T[i + 1, j + 2, k + 1] + T[i + 1, j + 1, k] + T[i + 1, j + 1, k + 2] -
+        6 * T[i + 1, j + 1, k + 1])
+end
+
+backend = get_backend(T)
+@hide_halo_communication g T2 boundary_width=(2, 2, 2) begin
+    update_temperature!(backend)(T2, T, dt; ndrange=(1:nx-2, 1:ny-2, 1:nz-2))
+end
+```
+
+`ndrange` is a tuple of index ranges or extents, or a `CartesianIndices`. The
+macro launches the call once per outer slab and once for the inner box, each
+time with a different `ndrange`. Ranges need not start at `1`. The partition
+widths, the small-range fallback and the rules for boundary statements are the
+same as for ParallelStencil.
+
+The schedule follows the array type of the exchanged fields, not a backend
+setting:
+
+```text
+CuArray or ROCArray fields
+wait for work queued on the task's stream
+outer slabs on a high-priority stream; wait for them
+  |-- task's stream:          inner box
+  |-- high-priority stream:   boundary updates, then update_halo! (x, y, z in order)
+wait for both streams; restore the task's stream
+
+every other array type (Array, CellArray)
+full kernel; boundary updates; synchronize; update_halo!
+```
+
+Two streams use the exchanged arrays at the same time, on disjoint cells. CUDA.jl
+and AMDGPU.jl normally order such use by making the second stream wait for the
+first, which would make the exchange wait for the inner box. The macro therefore
+switches implicit synchronization off for the exchanged arrays during the split
+and on again afterwards, also when a boundary update throws. Arrays where the
+caller had switched it off are switched on too. Other kernel arguments keep
+implicit synchronization, so a boundary update that uses one of them waits for
+the inner box: the result stays correct and only the overlap is lost.
+
+The AMDGPU methods mirror the CUDA ones and have not been run on AMD hardware.
 
 ## Runnable ParallelStencil example
 

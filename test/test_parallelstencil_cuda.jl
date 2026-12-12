@@ -77,6 +77,28 @@ end
     end
 end
 
+# The schedule switches implicit synchronization of the exchanged arrays off while
+# two streams use them. It must be back on afterwards, also after a throwing
+# boundary update. (`synchronizing` is a private CUDA.jl field: no public query.)
+synchronizing(A) = !hasfield(typeof(A.data[]), :synchronizing) || A.data[].synchronizing
+@testset "implicit synchronization is restored" begin
+    t = topology((0, 0, 0); comm, periods=(true, true, true))
+    n = 40
+    g = grid(t, (n, n, n))
+    A = CUDA.zeros(Float64, n, n, n)
+    ranges = (1:n-2, 1:n-2, 1:n-2)
+    @hide_halo_communication g A boundary_width=(2, 2, 2) begin
+        @parallel ranges increment_owned!(A, 1)
+    end
+    @test synchronizing(A)
+    @test_throws ErrorException @hide_halo_communication g A boundary_width=(2, 2, 2) begin
+        @parallel ranges increment_owned!(A, 1)
+        error("boundary update failed")
+    end
+    @test synchronizing(A)
+    @test !g.excache.pending
+end
+
 MPI.Barrier(comm)
 rank == 0 && println("test_parallelstencil_cuda.jl: all tests passed.")
 MPI.Finalize()
