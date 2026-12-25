@@ -1,6 +1,7 @@
 # HaloGrids.jl
 
 [![CI](https://github.com/albert-de-montserrat/HaloGrids.jl/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/albert-de-montserrat/HaloGrids.jl/actions/workflows/ci.yml)
+[![Stable documentation](https://img.shields.io/badge/docs-stable-blue.svg)](https://albert-de-montserrat.github.io/HaloGrids.jl/stable/)
 [![Documentation](https://img.shields.io/badge/docs-dev-blue.svg)](https://albert-de-montserrat.github.io/HaloGrids.jl/dev/)
 [![Julia compatibility](https://img.shields.io/badge/dynamic/toml?url=https%3A%2F%2Fraw.githubusercontent.com%2Falbert-de-montserrat%2FHaloGrids.jl%2Fmaster%2FProject.toml&query=%24.compat.julia&label=Julia&color=9558B2&prefix=%E2%89%A5%20)](Project.toml)
 [![Version](https://img.shields.io/badge/dynamic/toml?url=https%3A%2F%2Fraw.githubusercontent.com%2Falbert-de-montserrat%2FHaloGrids.jl%2Fmaster%2FProject.toml&query=%24.version&label=version&color=orange&prefix=v)](Project.toml)
@@ -26,16 +27,16 @@ different local sizes share one grid and one call: `update_halo!(g, Vx, Vy, P)`
 infers each array's overlap from its size.
 
 Read the [getting-started guide](docs/src/guide/getting-started.md) or browse
-the [online documentation](https://albert-de-montserrat.github.io/HaloGrids.jl/dev/).
+the [online documentation](https://albert-de-montserrat.github.io/HaloGrids.jl/stable/).
 
 ## Installation
 
-Requires Julia 1.10 or newer. To add the package from GitHub to your active Julia
-environment:
+Requires Julia 1.10 or newer. HaloGrids.jl is registered in the Julia General
+registry. To add it to your active Julia environment:
 
 ```julia
 using Pkg
-Pkg.add(url="https://github.com/albert-de-montserrat/HaloGrids.jl.git")
+Pkg.add("HaloGrids")
 ```
 
 For an existing checkout, instantiate its project from the repository root:
